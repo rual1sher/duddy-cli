@@ -32,7 +32,7 @@ export async function runTurn(messages: Message[], text: string, confirm: Confir
           await safePath(args.path || ".");
           result = await createFile(args.path, args.content, confirm);
         } else if (call.function.name === "bash") {
-          result = await bash(args.command, args.timeoutSeconds, confirm);
+          result = await bash(args.command, args.timeout_seconds, confirm);
         } else {
           result = "ошибка: неизвестный инструмент " + call.function.name;
         }
