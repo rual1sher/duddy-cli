@@ -3,8 +3,10 @@
 import { type Message } from "../src/llm/ask.ts";
 import { runTurn } from "../src/agent/runTurn.ts";
 import readline from "node:readline/promises";
+import { makeConfirm } from "../src/agent/confirm.ts";
 
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+const confirm = makeConfirm(rl);
 
 if (!process.env.OPENROUTER_API_KEY) {
   console.error("Нет ключа. Выполните: export OPENROUTER_API_KEY=sk-or-...");
@@ -20,7 +22,7 @@ while (true) {
   if (!text) continue;
 
   try {
-    await runTurn(messages, text);
+    await runTurn(messages, text, confirm);
 
     if (messages.length > 167) {
       messages = messages.slice(-166);
