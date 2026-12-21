@@ -1,39 +1,25 @@
 {
   "name": "duddy",
-  "version": "1.3.0",
-  "description": "Terminal AI Assistant for Linux & DevOps",
+  "version": "0.0.1",
+  "description": "Terminal AI assistant (learning rebuild)",
   "type": "module",
   "bin": {
-    "duddy": "bin/duddy.js"
+    "duddy": "bin/duddy.ts"
   },
   "engines": {
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "typecheck": "tsc"
   },
-  "files": [
-    "bin",
-    "src",
-    "README.md",
-    "LICENSE"
-  ],
-  "author": "alisher",
-  "preferGlobal": true,
-  "keywords": [
-    "ai",
-    "cli",
-    "terminal",
-    "devops",
-    "openrouter"
-  ],
   "license": "MIT",
   "dependencies": {
-    "chalk": "^6.0.0",
-    "ink": "^8.0.0",
-    "ink-text-input": "^6.0.0",
-    "openai": "^7.15.0",
-    "ora": "^9.4.1",
-    "react": "^19.3.1"
+    "dotenv": "^18.0.10",
+    "openai": "^7.15.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
   }
 }
