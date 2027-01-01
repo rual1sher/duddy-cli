@@ -1,59 +1,65 @@
-/**
- * @fileoverview Приветственный баннер Duddy CLI
- */
+/** @fileoverview Логотип Duddy для шапки чата и подпись рабочей папки */
 
 import chalk from 'chalk';
-import fs from 'node:fs';
-import { paint } from './theme.js';
+import { theme } from './theme.js';
 
-const pkg = JSON.parse(fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
+// Телевизор с антенной. Каждый символ — один пиксель: B корпус и лицо, S экран, точка — пусто
+const LOGO = [
+  '.....B...B.....',
+  '......B.B......',
+  '.BBBBBBBBBBBBB.',
+  'BSSSSSSSSSSSSSB',
+  'BSSBBSSSSSBBSSB',
+  'BSSSSSSSSSSSSSB',
+  'BSSSSBSSSBSSSSB',
+  'BSSSSSBBBSSSSSB',
+  'BSSSSSSSSSSSSSB',
+  '.BBBBBBBBBBBBB.',
+  '...............',
+  '....BBBBBBB....'
+];
 
-export const HINT = '/ — команды, Shift+Tab — режим';
-export const SEP = '  ·  ';
+export const LOGO_WIDTH = LOGO[0].length;
+
+/** Цвет пикселя или null для пустого места */
+function pixelColor(pixel) {
+  const colors = theme();
+  // Без цветов лицо слилось бы с экраном, поэтому экран остаётся пустым
+  if (chalk.level === 0) return pixel === 'B' ? colors.brand : null;
+  return { B: colors.brand, S: colors.logoScreen }[pixel] ?? null;
+}
+
+/** В одной клетке терминала два пикселя: верхний рисует цвет символа ▀, нижний — цвет фона */
+function drawCell(top, bottom) {
+  if (!top && !bottom) return ' ';
+  if (top === bottom) return chalk.hex(top)('█');
+  if (!bottom) return chalk.hex(top)('▀');
+  if (!top) return chalk.hex(bottom)('▄');
+  return chalk.hex(top).bgHex(bottom)('▀');
+}
 
 /**
- * Формирует строки приветственного баннера для отображения в терминале.
+ * Рисует логотип: две строки пикселей превращаются в одну строку терминала.
  *
- * @param {object} [options]
- * @param {string} [options.model='openrouter/free'] - Идентификатор активной модели
- * @param {string} [options.provider='openrouter'] - Идентификатор активного провайдера
- * @param {boolean} [options.hasKey=false] - Признак наличия API-ключа
- * @param {string} [options.cwd=process.cwd()] - Текущая рабочая папка
- * @returns {string[]} Массив из 3 строк баннера
+ * @returns {string[]}
  */
-export function bannerLines({
-  model = 'openrouter/free',
-  provider = 'openrouter',
-  hasKey = false,
-  cwd = process.cwd()
-} = {}) {
-  const home = process.env.HOME || process.env.USERPROFILE || '';
-  let prettyPath = home && cwd.startsWith(home) ? '~' + cwd.slice(home.length) : cwd;
-
-  const terminalCols = process.stdout.columns || 80;
-  const minColsForHint = 2 + 10 + SEP.length + HINT.length;
-
-  let line3Content;
-  if (terminalCols >= minColsForHint) {
-    const maxPathLen = terminalCols - 2 - SEP.length - HINT.length;
-    if (prettyPath.length > maxPathLen) {
-      prettyPath = maxPathLen <= 1 ? '…' : '…' + prettyPath.slice(-(maxPathLen - 1));
-    }
-    line3Content = prettyPath + SEP + HINT;
-  } else {
-    const maxPathLen = Math.max(1, terminalCols - 2);
-    if (prettyPath.length > maxPathLen) {
-      prettyPath = maxPathLen <= 1 ? '…' : '…' + prettyPath.slice(-(maxPathLen - 1));
-    }
-    line3Content = prettyPath;
+export function logoLines() {
+  const lines = [];
+  for (let y = 0; y < LOGO.length; y += 2) {
+    const cells = [...LOGO[y]].map((pixel, x) => drawCell(pixelColor(pixel), pixelColor(LOGO[y + 1][x])));
+    lines.push(cells.join(''));
   }
+  return lines;
+}
 
-  const modelInfo = hasKey
-    ? paint('muted')(model)
-    : paint('warning')('ключ не задан — выполните /login');
-
-  const line2 = '  ' + paint('accent').bold('Duddy') + ' ' + chalk.dim('v' + pkg.version) + '  ' + modelInfo;
-  const line3 = '  ' + paint('subtle')(line3Content);
-
-  return ['', line2, line3];
+/**
+ * Рабочая папка для показа: домашняя папка сокращается до «~».
+ *
+ * @param {string} [cwd]
+ * @returns {string}
+ */
+export function prettyCwd(cwd = process.cwd()) {
+  const home = process.env.HOME || '';
+  const insideHome = home && (cwd === home || cwd.startsWith(`${home}/`));
+  return insideHome ? `~${cwd.slice(home.length)}` : cwd;
 }

@@ -1,55 +1,76 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { stripVTControlCharacters } from 'node:util';
-import { bannerLines, HINT } from '../src/render/banner.js';
+import chalk from 'chalk';
+import React from 'react';
+import { render } from 'ink';
+import { logoLines, prettyCwd, LOGO_WIDTH } from '../src/render/banner.js';
+import { Banner } from '../src/ui/Banner.js';
 
-test('bannerLines возвращает 3 строки', () => {
-  const lines = bannerLines({ model: 'm1', hasKey: true });
-  assert.strictEqual(lines.length, 3);
-  assert.strictEqual(lines[0], '');
-});
+function renderBanner(session, columns) {
+  const stdout = new EventEmitter();
+  stdout.columns = columns;
+  stdout.rows = 24;
+  let frame = '';
+  stdout.write = (chunk) => {
+    frame = String(chunk);
+    return true;
+  };
+  const app = render(React.createElement(Banner, { session }), {
+    stdout,
+    debug: true,
+    exitOnCtrlC: false,
+    patchConsole: false
+  });
+  const shown = stripVTControlCharacters(frame);
+  app.unmount();
+  return shown;
+}
 
-test('bannerLines с hasKey: true — строка 2 содержит "Duddy" и модель', () => {
-  const lines = bannerLines({ model: 'test-model', hasKey: true });
-  const line2 = stripVTControlCharacters(lines[1]);
-  assert.ok(line2.includes('Duddy'), `Строка 2 должна содержать Duddy: "${line2}"`);
-  assert.ok(line2.includes('test-model'), `Строка 2 должна содержать модель: "${line2}"`);
-});
+const hasLogo = (frame) => /[█▀▄]/.test(frame);
 
-test('bannerLines с hasKey: false — строка 2 содержит "/login"', () => {
-  const lines = bannerLines({ model: 'test-model', hasKey: false });
-  const line2 = stripVTControlCharacters(lines[1]);
-  assert.ok(line2.includes('/login'), `Строка 2 должна содержать /login: "${line2}"`);
-});
-
-test('bannerLines — строка 3 содержит "/ — команды"', () => {
-  const lines = bannerLines({ model: 'test-model', hasKey: true });
-  const line3 = stripVTControlCharacters(lines[2]);
-  assert.ok(line3.includes('/ — команды'), `Строка 3 должна содержать "/ — команды": "${line3}"`);
-});
-
-test('bannerLines при узком терминале (cols=40) не переносит строки, при cols=120 содержит подсказку', () => {
-  const origCols = process.stdout.columns;
+test('logoLines: 6 строк одинаковой ширины, с цветом и без', () => {
+  const level = chalk.level;
   try {
-    process.stdout.columns = 40;
-    const longCwd = '/var/log/very/deeply/nested/directory/structure/that/exceeds/the/terminal/width/project';
-    const narrowLines = bannerLines({ cwd: longCwd, model: 'test-model', hasKey: true });
-    assert.strictEqual(narrowLines.length, 3);
-    for (const line of narrowLines) {
-      const visible = stripVTControlCharacters(line);
-      assert.ok(
-        visible.length <= 40,
-        `Видимая длина строки (${visible.length}) должна быть <= 40: "${visible}"`
-      );
+    for (const next of [0, 3]) {
+      chalk.level = next;
+      const lines = logoLines().map(line => stripVTControlCharacters(line));
+      assert.strictEqual(lines.length, 6);
+      assert.ok(lines.every(line => line.length === LOGO_WIDTH), lines.join('\n'));
     }
-    const narrowLine3 = stripVTControlCharacters(narrowLines[2]);
-    assert.ok(!narrowLine3.includes(HINT), 'При cols=40 подсказка не должна выводиться');
-
-    process.stdout.columns = 120;
-    const wideLines = bannerLines({ cwd: longCwd, model: 'test-model', hasKey: true });
-    const wideLine3 = stripVTControlCharacters(wideLines[2]);
-    assert.ok(wideLine3.includes(HINT), 'При cols=120 строка 3 должна содержать подсказку');
   } finally {
-    process.stdout.columns = origCols;
+    chalk.level = level;
+  }
+});
+
+test('шапка показывает имя, версию, модель и логотип', () => {
+  const frame = renderBanner({ model: 'test-model', apiKey: 'k', version: '9.8.7' }, 100);
+  assert.ok(frame.includes('Duddy v9.8.7'), frame);
+  assert.ok(frame.includes('test-model'), frame);
+  assert.ok(hasLogo(frame), frame);
+});
+
+test('без ключа вместо модели подсказка про /login', () => {
+  const frame = renderBanner({ model: 'test-model', apiKey: '' }, 100);
+  assert.ok(frame.includes('/login'), frame);
+  assert.ok(!frame.includes('test-model'), frame);
+});
+
+test('на узком экране логотипа нет, строки не вылезают за край', () => {
+  const frame = renderBanner({ model: 'very-long-model-name/'.repeat(5), apiKey: 'k' }, 40);
+  assert.ok(!hasLogo(frame), frame);
+  assert.ok(frame.split('\n').every(line => line.length <= 40), frame);
+});
+
+test('prettyCwd сокращает только домашнюю папку', () => {
+  const home = process.env.HOME;
+  try {
+    process.env.HOME = '/home/me';
+    assert.strictEqual(prettyCwd('/home/me'), '~');
+    assert.strictEqual(prettyCwd('/home/me/app'), '~/app');
+    assert.strictEqual(prettyCwd('/home/meow'), '/home/meow');
+  } finally {
+    process.env.HOME = home;
   }
 });

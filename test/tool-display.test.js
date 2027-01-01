@@ -43,9 +43,10 @@ test('toolTarget: относительный путь остаётся без и
   assert.strictEqual(toolTarget('read_file', {}), '');
 });
 
-test('toolTarget: команда bash остаётся без изменений', () => {
+test('toolTarget: команда bash: первая строка, число остальных, скрытые символы видны', () => {
   assert.strictEqual(toolTarget('bash', { command: 'npm test' }), 'npm test');
-  assert.strictEqual(toolTarget('bash', { command: 'echo hello\necho world' }), 'echo hello');
+  assert.strictEqual(toolTarget('bash', { command: 'echo hello\necho world' }), 'echo hello (+1 строка)');
+  assert.strictEqual(toolTarget('bash', { command: 'ls \x1b[8mrm' }), 'ls \\x1b[8mrm');
   assert.strictEqual(toolTarget('bash', {}), '');
 });
 

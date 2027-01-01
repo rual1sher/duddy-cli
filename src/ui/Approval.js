@@ -1,136 +1,84 @@
-/**
- * @fileoverview Компонент подтверждения файловых операций агента
- */
+/** @fileoverview Диалог подтверждения: что хочет сделать модель и ответ пользователя */
 
 import React, { useState } from 'react';
 import { Box, Text, useInput, usePaste } from 'ink';
 import { theme } from '../render/theme.js';
+import { Dialog } from './Dialog.js';
+import { DiffLine } from './DiffLine.js';
 
 const h = React.createElement;
 
-const CHOICES = [
-  { label: 'Да', value: 'yes' },
-  { label: 'Да, и не спрашивать в этой сессии', value: 'all' },
-  { label: 'Нет', value: 'no' }
-];
+/** Варианты ответа: клавиша, подпись в списке и короткая подпись в подсказке */
+function choicesFor({ sensitive, scope }) {
+  const isCommand = scope === 'command';
+  const yes = { value: 'yes', key: 'y', label: 'Да', hint: 'y — да' };
+  const all = {
+    value: 'all',
+    key: 'a',
+    label: `Да, и не спрашивать ${isCommand ? 'эту команду ' : ''}в этой сессии`,
+    hint: `a — ${isCommand ? 'да для этой команды' : 'да на всю сессию'}`
+  };
+  const no = { value: 'no', key: 'n', label: 'Нет', hint: 'n / Esc — нет' };
+  return sensitive ? [yes, no] : [yes, all, no];
+}
 
 /**
- * Компонент диалога подтверждения действий над файлами
- *
  * @param {object} props
- * @param {string} props.name - Название инструмента (create_file, edit_file и др.)
- * @param {string} props.relPath - Относительный путь к целевому файлу
- * @param {Array<object>} [props.preview=[]] - Список строк предпросмотра
- * @param {boolean} [props.sensitive=false] - Действие может раскрыть секреты или навредить: нет варианта «на всю сессию», по умолчанию выбрано «Нет»
- * @param {'file'|'command'} [props.scope='file'] - Что покрывает вариант «на всю сессию»
- * @param {(choice: 'yes'|'all'|'no') => void} props.onResolve - Резолв подтверждения
+ * @param {string} props.name - Инструмент
+ * @param {string} props.relPath - Файл или команда
+ * @param {Array<{ kind: string, text: string }>} [props.preview] - Что изменится
+ * @param {boolean} [props.sensitive] - Секреты или опасная команда: спрашивать каждый раз, по умолчанию «Нет»
+ * @param {'file'|'command'} [props.scope] - Что покрывает ответ «не спрашивать»
+ * @param {(choice: 'yes'|'all'|'no') => void} props.onResolve
  * @returns {React.ReactElement}
  */
 export function Approval({ name, relPath, preview = [], sensitive = false, scope = 'file', onResolve }) {
   const t = theme();
-  const allLabel = scope === 'command' ? 'Да, и не спрашивать эту команду в этой сессии' : 'Да, и не спрашивать в этой сессии';
-  const choices = (sensitive ? CHOICES.filter(c => c.value !== 'all') : CHOICES)
-    .map(c => (c.value === 'all' ? { ...c, label: allLabel } : c));
-  const [selectedIndex, setSelectedIndex] = useState(sensitive ? choices.length - 1 : 0);
+  const choices = choicesFor({ sensitive, scope });
+  const [selected, setSelected] = useState(sensitive ? choices.length - 1 : 0);
 
   // Без слушателя Ink отдал бы вставку в useInput, и текст «y» из буфера подтвердил бы действие
   usePaste(() => {});
 
+  // Команда показана целиком в предпросмотре, обрезанная подпись в заголовке не нужна
+  const isCommandShown = preview.some(line => line.kind === 'command');
+
   useInput((input, key) => {
-    if (key.escape || input === 'n' || input === 'N') {
-      if (typeof onResolve === 'function') onResolve('no');
-      return;
-    }
+    const byKey = choices.find(choice => choice.key === input.toLowerCase());
 
-    if (input === 'y' || input === 'Y') {
-      if (typeof onResolve === 'function') onResolve('yes');
-      return;
-    }
-
-    if (!sensitive && (input === 'a' || input === 'A')) {
-      if (typeof onResolve === 'function') onResolve('all');
-      return;
-    }
-
-    if (key.upArrow) {
-      setSelectedIndex(prev => (prev - 1 + choices.length) % choices.length);
-      return;
-    }
-
-    if (key.downArrow) {
-      setSelectedIndex(prev => (prev + 1) % choices.length);
-      return;
-    }
-
-    if (key.return) {
-      if (typeof onResolve === 'function') {
-        onResolve(choices[selectedIndex].value);
-      }
-    }
+    if (key.escape) onResolve('no');
+    else if (byKey) onResolve(byKey.value);
+    else if (key.upArrow) setSelected(i => (i - 1 + choices.length) % choices.length);
+    else if (key.downArrow) setSelected(i => (i + 1) % choices.length);
+    else if (key.return) onResolve(choices[selected].value);
   });
 
   return h(
-    Box,
+    Dialog,
     {
-      borderStyle: 'round',
+      title: isCommandShown ? 'Выполнить команду?' : `Разрешить ${name}: ${relPath}?`,
+      color: t.warning,
       borderColor: t.warning,
-      paddingX: 1,
-      flexDirection: 'column',
-      width: '100%'
+      hint: `${choices.map(choice => choice.hint).join(' · ')} · ↑↓ Enter`
     },
-    h(Text, { bold: true, color: t.warning }, `Разрешить ${name}: ${relPath}?`),
     preview.length > 0
       ? h(
           Box,
-          { flexDirection: 'column', marginTop: 1, marginBottom: 1 },
-          preview.map((item, idx) => {
-            if (item.kind === 'del') {
-              const rawLine = `- ${item.text || ''}`;
-              const truncated = rawLine.slice(0, 140);
-              return h(Text, { key: idx, color: t.diffDelFg, backgroundColor: t.diffDelBg, wrap: 'truncate-end' }, truncated);
-            }
-            if (item.kind === 'add') {
-              const rawLine = `+ ${item.text || ''}`;
-              const truncated = rawLine.slice(0, 140);
-              return h(Text, { key: idx, color: t.diffAddFg, backgroundColor: t.diffAddBg, wrap: 'truncate-end' }, truncated);
-            }
-            if (item.kind === 'warn') {
-              return h(Text, { key: idx, color: t.warning }, item.text);
-            }
-            if (item.kind === 'info') {
-              return h(Text, { key: idx, bold: true, color: t.text }, item.text);
-            }
-            return h(Text, { key: idx, color: t.muted }, item.text);
-          })
+          { flexDirection: 'column', marginTop: 1 },
+          preview.map((line, i) => h(DiffLine, { key: i, line }))
         )
       : null,
     h(
       Box,
-      { flexDirection: 'column', marginTop: preview.length > 0 ? 0 : 1 },
-      choices.map((c, i) => {
-        const isSelected = i === selectedIndex;
+      { flexDirection: 'column', marginTop: 1 },
+      choices.map((choice, i) => {
+        const isSelected = i === selected;
         return h(
-          Box,
-          { key: c.value, flexDirection: 'row' },
-          h(Text, { color: isSelected ? t.accent : t.subtle }, isSelected ? '❯ ' : '  '),
-          h(
-            Text,
-            { bold: isSelected, color: isSelected ? t.accent : t.text },
-            c.label
-          )
+          Text,
+          { key: choice.value, bold: isSelected, color: isSelected ? t.accent : t.text },
+          `${isSelected ? '❯' : ' '} ${choice.label}`
         );
       })
-    ),
-    h(
-      Box,
-      { marginTop: 1 },
-      h(
-        Text,
-        { color: t.subtle, dimColor: true },
-        sensitive
-          ? 'y — да · n / Esc — нет · ↑↓ Enter'
-          : `y — да · a — ${scope === 'command' ? 'да для этой команды' : 'да на всю сессию'} · n / Esc — нет · ↑↓ Enter`
-      )
     )
   );
 }

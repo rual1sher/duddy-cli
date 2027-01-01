@@ -10,7 +10,7 @@ import {
   theme,
   paint
 } from '../src/render/theme.js';
-import { bannerLines } from '../src/render/banner.js';
+import { logoLines } from '../src/render/banner.js';
 
 test('THEME_IDS содержит 4 идентификатора: ровно 2 тёмные и 2 светлые темы', () => {
   assert.strictEqual(THEME_IDS.length, 4);
@@ -48,15 +48,15 @@ test('setTheme("nope") возвращает "dark" и getThemeId() === "dark"; s
   }
 });
 
-test('результат bannerLines({ model: \'m\', hasKey: true }) отличается между dark и light при принудительном chalk.level = 3', () => {
+test('logoLines() берёт цвета из текущей темы при принудительном chalk.level = 3', () => {
   const originalLevel = chalk.level;
   try {
     chalk.level = 3;
-    setTheme('dark');
-    const darkLines = bannerLines({ model: 'm', hasKey: true });
-    setTheme('light');
-    const lightLines = bannerLines({ model: 'm', hasKey: true });
-    assert.notDeepStrictEqual(darkLines, lightLines);
+    for (const id of THEME_IDS) {
+      setTheme(id);
+      const [top] = logoLines();
+      assert.ok(top.includes(paint('brand')('▀')), id);
+    }
   } finally {
     chalk.level = originalLevel;
     setTheme('dark');

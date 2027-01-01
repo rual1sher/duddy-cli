@@ -2,7 +2,13 @@
 
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
-import { loadConfig, getActiveApiKey, DEFAULT_SYSTEM_PROMPT, LOCAL_SYSTEM_PROMPT, systemPromptFor } from "../src/session/config.js";
+import {
+  loadConfig,
+  getActiveApiKey,
+  DEFAULT_SYSTEM_PROMPT,
+  LOCAL_SYSTEM_PROMPT,
+  systemPromptFor,
+} from "../src/session/config.js";
 import { getProvider } from "../src/llm/providers.js";
 import { startTui } from "../src/ui/index.js";
 import { runAgentTurn } from "../src/agent/agent.js";
@@ -36,31 +42,31 @@ async function main() {
   // Handle flags
   if (rawArgs.includes("--help") || rawArgs.includes("-h")) {
     console.log(`
-${paint('accent').bold("Duddy")} - Terminal AI Assistant for Linux & DevOps
+${paint("accent").bold("Duddy")} - Terminal AI Assistant for Linux & DevOps
 
 ${chalk.bold("Usage:")}
-  ${paint('success')("duddy")}                       Start interactive chat session (like agy)
-  ${paint('success')("duddy update")}                Обновить Duddy до последней версии
-  ${paint('success')('duddy "your question"')}       Ask a quick one-off question
-  ${paint('success')('cat error.log | duddy "explain"')} Analyze piped input
+  ${paint("success")("duddy")}                       Start interactive chat session (like agy)
+  ${paint("success")("duddy update")}                Обновить Duddy до последней версии
+  ${paint("success")('duddy "your question"')}       Ask a quick one-off question
+  ${paint("success")('cat error.log | duddy "explain"')} Analyze piped input
 
 ${chalk.bold("Options:")}
-  ${paint('warning')("-y, --yes")}   Automatically confirm all tool actions without prompt
-  ${paint('warning')("-h, --help")}  Show help
-  ${paint('warning')("-v, --version")} Show version
+  ${paint("warning")("-y, --yes")}   Automatically confirm all tool actions without prompt
+  ${paint("warning")("-h, --help")}  Show help
+  ${paint("warning")("-v, --version")} Show version
 
 ${chalk.bold("Interactive Commands:")}
-  ${paint('warning')("/update")}  Обновить Duddy до последней версии
-  ${paint('warning')("/model")}   Список моделей ваших провайдеров с поиском (включая локальную Ollama)
-  ${paint('warning')("/effort")}  Set reasoning level (auto, low, medium, high)
-  ${paint('warning')("/theme")}   Выбрать цветовую тему
-  ${paint('warning')("/login")}   Login: OpenRouter or local Ollama
-  ${paint('warning')("/clear")}   Clear conversation context
-  ${paint('warning')("/compact")} Сжать историю диалога в пересказ
-  ${paint('warning')("/context")} Show context window
-  ${paint('warning')("/usage")}   Show model limits and token spend
-  ${paint('warning')("/exit")}    Quit session
-  ${paint('warning')("Shift+Tab")} Режим: обычный → правки без подтверждения → план → авто
+  ${paint("warning")("/update")}  Обновить Duddy до последней версии
+  ${paint("warning")("/model")}   Список моделей ваших провайдеров с поиском (включая локальную Ollama)
+  ${paint("warning")("/effort")}  Set reasoning level (auto, low, medium, high)
+  ${paint("warning")("/theme")}   Выбрать цветовую тему
+  ${paint("warning")("/login")}   Login: OpenRouter or local Ollama
+  ${paint("warning")("/clear")}   Clear conversation context
+  ${paint("warning")("/compact")} Сжать историю диалога в пересказ
+  ${paint("warning")("/context")} Show context window
+  ${paint("warning")("/usage")}   Show model limits and token spend
+  ${paint("warning")("/exit")}    Quit session
+  ${paint("warning")("Shift+Tab")} Режим: обычный → правки без подтверждения → план → авто
 `);
     process.exit(0);
   }
@@ -103,10 +109,7 @@ ${chalk.bold("Interactive Commands:")}
     version: pkg.version,
     provider,
     apiKey,
-    model:
-      config.model ||
-      config.models?.[provider] ||
-      getProvider(provider).defaultModel,
+    model: config.model || config.models?.[provider] || getProvider(provider).defaultModel,
     reasoningEffort: config.reasoningEffort || "auto",
     temperature: config.temperature ?? 0.4,
     systemPrompt: DEFAULT_SYSTEM_PROMPT + fullContext,
@@ -132,7 +135,7 @@ ${chalk.bold("Interactive Commands:")}
       const p = getProvider(session.provider);
       const envHint = p.envVars.join(" или ");
       console.error(
-        paint('error')(
+        paint("error")(
           `Error: ${p.title} API key not configured. Run \`duddy\` interactively or set ${envHint}.`,
         ),
       );
@@ -152,7 +155,6 @@ ${chalk.bold("Interactive Commands:")}
     };
     renderer.setToolCtx?.(toolCtx);
 
-    const startTime = Date.now();
     const messagesToSend = [
       { role: "system", content: systemPromptFor(session) },
       { role: "user", content: combinedContent },
@@ -176,23 +178,22 @@ ${chalk.bold("Interactive Commands:")}
         events: renderer.events,
       });
 
-      const turnElapsed = elapsedMs ?? Math.max(0, Date.now() - startTime - (toolCtx.approvalWaitMs || 0));
-      const durationStr = formatDuration(turnElapsed);
+      const durationStr = formatDuration(elapsedMs);
       console.log(
-        paint('border')("╰─ ") +
-          paint('success')("✔ Готово") +
-          paint('subtle')(` · ${durationStr}${requestsSuffix(requestCount)}\n`),
+        paint("border")("╰─ ") +
+          paint("success")("✔ Готово") +
+          paint("subtle")(` · ${durationStr}${requestsSuffix(requestCount)}\n`),
       );
     } catch (err) {
       if (controller.signal.aborted || err?.name === "AbortError") {
-        console.error(paint('warning')(`\nОстановлено${requestsSuffix(err.requestCount)}`));
+        console.error(paint("warning")(`\nОстановлено${requestsSuffix(err.requestCount)}`));
         process.exitCode = 130;
       } else {
-        console.error(paint('error')(`\nError: ${errorText(err)}`));
+        console.error(paint("error")(`\nError: ${errorText(err)}`));
         const hint = handleModelError(err, session);
-        if (hint) console.error(paint('warning')(`↳ ${hint}`));
-        if (typeof err.requestCount === 'number') {
-          console.error(paint('subtle')(`Запросов к модели: ${err.requestCount}`));
+        if (hint) console.error(paint("warning")(`↳ ${hint}`));
+        if (typeof err.requestCount === "number") {
+          console.error(paint("subtle")(`Запросов к модели: ${err.requestCount}`));
         }
         process.exit(1);
       }
@@ -209,7 +210,7 @@ ${chalk.bold("Interactive Commands:")}
   // If stdin is not TTY and no arguments or piped data provided
   if (!process.stdin.isTTY) {
     console.error(
-      paint('warning')(
+      paint("warning")(
         'Интерактивный режим недоступен без TTY. Для разового запроса используйте: duddy "вопрос"',
       ),
     );
@@ -221,6 +222,6 @@ ${chalk.bold("Interactive Commands:")}
 }
 
 main().catch((err) => {
-  console.error(paint('error')("Fatal error:"), err);
+  console.error(paint("error")("Fatal error:"), err);
   process.exit(1);
 });

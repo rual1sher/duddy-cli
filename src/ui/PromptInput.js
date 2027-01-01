@@ -1,251 +1,88 @@
-/**
- * @fileoverview Компонент многострочного ввода с переносом по словам, ограничением высоты и прокруткой
- */
+/** @fileoverview Многострочное поле ввода: перенос по словам, курсор и прокрутка длинного текста */
 
 import React, { useState, useRef, useEffect } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { theme } from '../render/theme.js';
-import { wrapInput, cursorPosition, visibleRange } from './wrapInput.js';
+import { charAt, editText } from './editText.js';
+import { cursorPosition, lineText, visibleRange, wrapInput } from './wrapInput.js';
 
 const h = React.createElement;
 
-/**
- * Проверяет, образуют ли два UTF-16 символа суррогатную пару.
- *
- * @param {string} str - Строка
- * @param {number} index - Индекс первого символа пары
- * @returns {boolean}
- */
-function isSurrogatePair(str, index) {
-  const hi = str.charCodeAt(index);
-  const lo = str.charCodeAt(index + 1);
-  return hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff;
+/** Строка с курсором: символ под ним рисуется в обратных цветах */
+function CursorLine({ text, column, color }) {
+  const char = charAt(text, column);
+  return h(
+    Text,
+    { wrap: 'truncate-end', color },
+    text.slice(0, column),
+    h(Text, { inverse: true }, char || ' '),
+    text.slice(column + char.length)
+  );
+}
+
+/** Клавиши, которые обрабатывает InputBox или App, а не само поле */
+function isForeignKey(input, key) {
+  return key.upArrow || key.downArrow || key.tab || key.escape || (key.ctrl && input === 'c');
 }
 
 /**
- * Возвращает полный символ (кодовую точку) по индексу с сохранением суррогатных пар.
- *
- * @param {string} str - Строка
- * @param {number} index - Индекс символа
- * @returns {string} Символ (длиной 1 или 2 UTF-16 единицы)
- */
-function getCodePointAt(str, index) {
-  if (index >= str.length) return '';
-  if (index + 1 < str.length && isSurrogatePair(str, index)) {
-    return str.slice(index, index + 2);
-  }
-  return str[index];
-}
-
-/**
- * Компонент PromptInput заменяет ink-text-input в поле ввода чата.
- * Поддерживает многострочный перенос по словам, ограничение высоты maxLines
- * и прокрутку с индикаторами скрытых строк.
- *
  * @param {object} props
- * @param {string} [props.value=''] - Текущий текст ввода
- * @param {(val: string) => void} [props.onChange] - Колбэк изменения текста
- * @param {(val: string) => void} [props.onSubmit] - Колбэк отправки (Enter)
- * @param {string} [props.placeholder=''] - Текст-заполнитель
- * @param {boolean} [props.focus=true] - Активен ли фокус ввода
- * @param {boolean} [props.showCursor=true] - Показывать ли курсор
- * @param {number} [props.width=80] - Доступная ширина в колонках
- * @param {number} [props.maxLines=10] - Максимальная высота поля в строках
+ * @param {string} props.value
+ * @param {(value: string) => void} props.onChange
+ * @param {(value: string) => void} props.onSubmit - Enter
+ * @param {string} [props.placeholder]
+ * @param {number} [props.width] - Ширина в колонках
+ * @param {number} [props.maxLines] - Высота, после которой текст прокручивается
  * @returns {React.ReactElement}
  */
-export function PromptInput({
-  value = '',
-  onChange,
-  onSubmit,
-  placeholder = '',
-  focus = true,
-  showCursor = true,
-  width = 80,
-  maxLines = 10
-}) {
+export function PromptInput({ value, onChange, onSubmit, placeholder = '', width = 80, maxLines = 10 }) {
   const t = theme();
-  const [cursorOffset, setCursorOffset] = useState(() => (value || '').length);
-  const prevStartRef = useRef(0);
+  const [cursor, setCursor] = useState(value.length);
+  const firstVisibleRef = useRef(0);
 
+  // Текст могли сократить снаружи, например после отправки
   useEffect(() => {
-    const len = (value || '').length;
-    if (cursorOffset > len) {
-      setCursorOffset(len);
+    if (cursor > value.length) setCursor(value.length);
+  }, [value, cursor]);
+
+  useInput((input, key) => {
+    if (isForeignKey(input, key)) return;
+    if (key.return) {
+      onSubmit(value);
+      return;
     }
-  }, [value, cursorOffset]);
+    const next = editText({ value, cursor: Math.min(cursor, value.length) }, input, key);
+    setCursor(next.cursor);
+    if (next.value !== value) onChange(next.value);
+  });
 
-  useInput(
-    (input, key) => {
-      if (
-        key.upArrow ||
-        key.downArrow ||
-        (key.ctrl && input === 'c') ||
-        key.tab ||
-        (key.shift && key.tab) ||
-        key.escape
-      ) {
-        return;
-      }
-
-      if (key.return) {
-        if (typeof onSubmit === 'function') {
-          onSubmit(value);
-        }
-        return;
-      }
-
-      let nextOffset = cursorOffset;
-      let nextValue = value || '';
-
-      if (key.leftArrow) {
-        if (showCursor && nextOffset > 0) {
-          const step = nextOffset >= 2 && isSurrogatePair(nextValue, nextOffset - 2) ? 2 : 1;
-          nextOffset -= step;
-        }
-      } else if (key.rightArrow) {
-        if (showCursor && nextOffset < nextValue.length) {
-          const step = nextOffset + 1 < nextValue.length && isSurrogatePair(nextValue, nextOffset) ? 2 : 1;
-          nextOffset += step;
-        }
-      } else if (key.backspace || key.delete) {
-        if (nextOffset > 0) {
-          const step = nextOffset >= 2 && isSurrogatePair(nextValue, nextOffset - 2) ? 2 : 1;
-          nextValue = nextValue.slice(0, nextOffset - step) + nextValue.slice(nextOffset);
-          nextOffset -= step;
-        }
-      } else if (input) {
-        nextValue = nextValue.slice(0, nextOffset) + input + nextValue.slice(nextOffset);
-        nextOffset += input.length;
-      }
-
-      if (nextOffset < 0) nextOffset = 0;
-      if (nextOffset > nextValue.length) nextOffset = nextValue.length;
-
-      setCursorOffset(nextOffset);
-      if (nextValue !== value && typeof onChange === 'function') {
-        onChange(nextValue);
-      }
-    },
-    { isActive: focus }
-  );
-
-  if (!value || value.length === 0) {
-    let content = null;
-    if (placeholder && placeholder.length > 0) {
-      if (showCursor && focus) {
-        const firstChar = getCodePointAt(placeholder, 0);
-        const rest = placeholder.slice(firstChar.length);
-        content = [
-          h(Text, { key: 'cur', inverse: true }, firstChar),
-          h(Text, { key: 'rest' }, rest)
-        ];
-      } else {
-        content = placeholder;
-      }
-    } else if (showCursor && focus) {
-      content = h(Text, { key: 'cur', inverse: true }, ' ');
-    } else {
-      content = '';
-    }
-
-    return h(
-      Box,
-      { flexDirection: 'column' },
-      h(Text, { wrap: 'truncate-end', color: t.muted }, content)
-    );
-  }
+  if (!value) return h(CursorLine, { text: placeholder, column: 0, color: t.muted });
 
   const lines = wrapInput(value, width);
-  const cursorPos = cursorPosition(lines, cursorOffset, width, value);
-  const isVirtual = cursorPos.line === lines.length;
-  const totalLines = isVirtual ? lines.length + 1 : lines.length;
-  const start = visibleRange(totalLines, cursorPos.line, maxLines, prevStartRef.current);
-  prevStartRef.current = start;
+  const cursorLine = cursorPosition(lines, cursor, width, value).line;
+  // Курсор может стоять на строке после последней
+  const total = Math.max(lines.length, cursorLine + 1);
+  const first = visibleRange(total, cursorLine, maxLines, firstVisibleRef.current);
+  firstVisibleRef.current = first;
+  const last = Math.min(total, first + maxLines) - 1;
 
-  const count = Math.min(maxLines, totalLines - start);
-  const linesAbove = start > 0 ? start : 0;
-  const linesBelow = totalLines > start + count ? totalLines - (start + count) : 0;
+  const renderRow = (index) => {
+    const range = lines[index] || { start: value.length, end: value.length };
+    const text = lineText(value, range);
+    if (index === cursorLine) {
+      return h(CursorLine, { key: index, text, column: Math.min(cursor - range.start, text.length) });
+    }
+
+    // Крайняя строка окна уступает место подсказке, сколько строк скрыто
+    const hidden = total - 1 - last;
+    let hint = '';
+    if (index === first && first > 0) hint = `↑ ещё ${first} стр.`;
+    else if (index === last && hidden > 0) hint = `↓ ещё ${hidden} стр.`;
+
+    return h(Text, { key: index, wrap: 'truncate-end', color: hint ? t.muted : undefined }, hint || text);
+  };
 
   const rows = [];
-  for (let i = 0; i < count; i++) {
-    const lineIdx = start + i;
-
-    // Подсказка о скрытых строках сверху
-    if (i === 0 && linesAbove > 0 && lineIdx !== cursorPos.line) {
-      rows.push(
-        h(
-          Text,
-          { key: 'hint-above', wrap: 'truncate-end', color: t.muted },
-          `↑ ещё ${linesAbove} стр.`
-        )
-      );
-      continue;
-    }
-
-    // Подсказка о скрытых строках снизу
-    if (i === count - 1 && linesBelow > 0 && lineIdx !== cursorPos.line) {
-      rows.push(
-        h(
-          Text,
-          { key: 'hint-below', wrap: 'truncate-end', color: t.muted },
-          `↓ ещё ${linesBelow} стр.`
-        )
-      );
-      continue;
-    }
-
-    const isCursorLine = lineIdx === cursorPos.line && showCursor && focus;
-
-    if (lineIdx === lines.length) {
-      rows.push(
-        h(
-          Text,
-          { key: `line-${lineIdx}`, wrap: 'truncate-end' },
-          isCursorLine ? h(Text, { inverse: true }, ' ') : ''
-        )
-      );
-      continue;
-    }
-
-    const range = lines[lineIdx];
-    let lineText = value.slice(range.start, range.end);
-    const hasNewline = /\r?\n$/.test(lineText);
-    lineText = lineText.replace(/\r?\n$/, '');
-
-    if (!isCursorLine) {
-      rows.push(h(Text, { key: `line-${lineIdx}`, wrap: 'truncate-end' }, lineText));
-      continue;
-    }
-
-    const effEnd = hasNewline
-      ? range.end - (range.end > 1 && value[range.end - 2] === '\r' ? 2 : 1)
-      : range.end;
-
-    if (cursorOffset >= effEnd) {
-      rows.push(
-        h(
-          Text,
-          { key: `line-${lineIdx}`, wrap: 'truncate-end' },
-          lineText,
-          h(Text, { inverse: true }, ' ')
-        )
-      );
-    } else {
-      const localOffset = Math.max(0, cursorOffset - range.start);
-      const char = getCodePointAt(lineText, localOffset);
-      const before = lineText.slice(0, localOffset);
-      const after = lineText.slice(localOffset + char.length);
-      rows.push(
-        h(
-          Text,
-          { key: `line-${lineIdx}`, wrap: 'truncate-end' },
-          before,
-          h(Text, { inverse: true }, char),
-          after
-        )
-      );
-    }
-  }
-
+  for (let index = first; index <= last; index++) rows.push(renderRow(index));
   return h(Box, { flexDirection: 'column' }, rows);
 }

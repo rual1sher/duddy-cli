@@ -1,43 +1,27 @@
-/**
- * @fileoverview Поле ввода сообщений с историей и всплывающим меню команд
- */
+/** @fileoverview Поле ввода: очередь, вложения, текст и меню команд */
 
 import React, { useState, useRef, useEffect } from 'react';
-import { Box, Text, useInput, useWindowSize } from 'ink';
-import { PromptInput } from './PromptInput.js';
-import { theme } from '../render/theme.js';
+import { Box, Text, useWindowSize } from 'ink';
 import { formatBytes } from '../images/images.js';
-import { useInputHistory } from './hooks/useInputHistory.js';
-import { useAttachments } from './hooks/useAttachments.js';
+import { theme } from '../render/theme.js';
 import { CommandMenu } from './CommandMenu.js';
+import { InputKeys } from './InputKeys.js';
+import { PromptInput } from './PromptInput.js';
+import { useAttachments } from './hooks/useAttachments.js';
+import { useInputHistory } from './hooks/useInputHistory.js';
 
 const h = React.createElement;
 
 /**
- * Обработчик клавиш поля ввода. Монтируется после PromptInput с тем же key,
- * чтобы подписаться позже него: обработка Ctrl+V убирает уже вставленный им символ.
- *
  * @param {object} props
- * @param {(input: string, key: object) => void} props.onInput - Обработчик клавиш
- * @returns {null}
- */
-function InputKeys({ onInput }) {
-  useInput(onInput);
-  return null;
-}
-
-/**
- * Компонент поля ввода
- *
- * @param {object} props
- * @param {boolean} [props.busy=false] - Занят ли агент ответом
- * @param {Array<string>} [props.queued=[]] - Очередь сообщений, ожидающих обработки
- * @param {string} [props.draft=''] - Черновик текста для восстановления
- * @param {number} [props.draftKey=0] - Ключ обновления черновика
- * @param {boolean} [props.overlayOpen=false] - Открыт ли оверлей (селектор, подтверждение и т.д.)
- * @param {boolean} [props.imagesSupported=true] - Поддерживает ли текущая модель изображения
- * @param {Array<{ cmd: string, desc: string }>} [props.commands=[]] - Доступные слеш-команды
- * @param {(text: string, images?: Array<{ mime: string, data: Buffer }>) => void} props.onSend - Колбэк отправки
+ * @param {boolean} [props.busy] - Модель отвечает
+ * @param {string[]} [props.queued] - Сообщения, которые ждут своей очереди
+ * @param {string} [props.draft] - Текст, который нужно вернуть в поле
+ * @param {number} [props.draftKey] - Меняется, когда пришёл новый draft
+ * @param {boolean} [props.overlayOpen] - Открыто окно, поле скрыто
+ * @param {boolean} [props.imagesSupported] - Модель принимает картинки
+ * @param {Array<{ cmd: string, desc: string }>} [props.commands]
+ * @param {(text: string, images: Array<{ mime: string, data: Buffer }>) => void} props.onSend
  * @returns {React.ReactElement|null}
  */
 export function InputBox({
@@ -51,212 +35,140 @@ export function InputBox({
   onSend
 }) {
   const t = theme();
-  const windowSize = useWindowSize();
-  const columns = windowSize?.columns || process.stdout.columns || 80;
-  const rows = windowSize?.rows || process.stdout.rows || 24;
-  const width = Math.max(10, columns - 6);
-  const maxLines = Math.max(3, Math.min(10, Math.floor(rows / 3)));
+  const { columns, rows } = useWindowSize();
   const [value, setValue] = useState('');
-  const [commandIndex, setCommandIndex] = useState(0);
+  const [selected, setSelected] = useState(0);
   const [inputKey, setInputKey] = useState(0);
-  const prevValueRef = useRef('');
+  const prevRef = useRef({ value: '', browsing: false });
 
-  // PromptInput двигает курсор только при своём вводе, смена key пересоздаёт его с курсором в конце
+  // Новый key пересоздаёт поле, и курсор встаёт в конец текста
   const setValueAtEnd = (next) => {
     setValue(next);
     setInputKey(k => k + 1);
   };
 
-  const {
-    navigateUp,
-    navigateDown,
-    pushHistory,
-    resetHistoryIndex
-  } = useInputHistory({ setValueAtEnd });
+  const history = useInputHistory({ setValueAtEnd });
+  const { attachments, notice, cleanLabels, pasteClipboardImage, resetAttachments, getImagesForSubmit } =
+    useAttachments({
+      overlayOpen,
+      // Вставка текста и картинок — тоже ручная правка
+      setValueAtEnd: (next) => {
+        history.setBrowsing(false);
+        setValueAtEnd(next);
+      }
+    });
 
-  const {
-    attachments,
-    notice,
-    setNotice,
-    cleanLabels,
-    pasteClipboardImage,
-    resetAttachments,
-    getImagesForSubmit
-  } = useAttachments({ overlayOpen, setValueAtEnd });
+  const isCommand = value.startsWith('/') && !value.includes(' ');
+  const matches = isCommand ? commands.filter(({ cmd }) => cmd.startsWith(value)) : [];
 
-  const isCommandMode = value.startsWith('/') && !value.includes(' ');
-  const filteredCommands = isCommandMode
-    ? commands.filter(c => c.cmd.startsWith(value))
-    : [];
+  // Команда из истории сама выбрана в меню: Enter и Tab не должны подменить её похожей
+  const current = history.isBrowsing() ? matches.findIndex(({ cmd }) => cmd === value) : selected;
+
+  useEffect(() => setSelected(0), [value]);
 
   useEffect(() => {
-    setCommandIndex(0);
-  }, [value]);
-
-  useEffect(() => {
-    if (draftKey > 0) {
-      setValueAtEnd(prev => (prev ? `${draft} ${prev}` : draft));
-      resetHistoryIndex();
-    }
+    if (draftKey === 0) return;
+    setValueAtEnd(prev => (prev ? `${draft} ${prev}` : draft));
+    history.reset();
   }, [draftKey, draft]);
 
-  const handleInputChange = (next) => {
-    prevValueRef.current = value;
+  const handleChange = (next) => {
+    prevRef.current = { value, browsing: history.isBrowsing() };
+    history.setBrowsing(false);
     const cleaned = cleanLabels(value, next);
-    if (cleaned !== next) {
-      setValueAtEnd(cleaned);
-    } else {
-      setValue(next);
-    }
+    if (cleaned === next) setValue(next);
+    else setValueAtEnd(cleaned);
+  };
+
+  const clearInput = () => {
+    setValue('');
+    setSelected(0);
+    resetAttachments();
   };
 
   const handleKey = (input, key) => {
     if (key.escape) {
-      if (busy) {
-        return;
-      }
-      setValue('');
-      setCommandIndex(0);
-      resetHistoryIndex();
-      resetAttachments();
+      // Во время ответа Esc прерывает модель, этим занимается App
+      if (busy) return;
+      clearInput();
+      history.reset();
       return;
     }
 
-    if (key.ctrl && input === 's') {
-      setValue(prevValueRef.current);
+    if (key.ctrl && (input === 's' || input === 'v')) {
+      // Поле уже вставило саму букву, возвращаем прежний текст
+      setValue(prevRef.current.value);
+      history.setBrowsing(prevRef.current.browsing);
+      if (input === 'v') pasteClipboardImage();
       return;
     }
 
-    if (key.ctrl && input === 'v') {
-      setValue(prevValueRef.current);
-      pasteClipboardImage();
+    if (key.tab && !key.shift && matches.length > 0) {
+      history.setBrowsing(false);
+      setValueAtEnd((matches[current] || matches[0]).cmd);
       return;
     }
 
-    if (isCommandMode && filteredCommands.length > 0) {
-      if (key.upArrow) {
-        setCommandIndex(prev => (prev - 1 + filteredCommands.length) % filteredCommands.length);
-        return;
-      }
-      if (key.downArrow) {
-        setCommandIndex(prev => (prev + 1) % filteredCommands.length);
-        return;
-      }
-      if (key.tab && !key.shift) {
-        const target = filteredCommands[commandIndex]?.cmd || filteredCommands[0].cmd;
-        setValueAtEnd(target);
-        return;
-      }
-    } else {
-      if (key.upArrow) {
-        navigateUp(value);
-        return;
-      }
-      if (key.downArrow) {
-        navigateDown();
-        return;
-      }
+    // Пока листается история, стрелки не уходят в меню команд, иначе листание застрянет
+    if (matches.length > 0 && !history.isBrowsing()) {
+      if (key.upArrow) setSelected(i => (i - 1 + matches.length) % matches.length);
+      else if (key.downArrow) setSelected(i => (i + 1) % matches.length);
+      return;
     }
+
+    if (key.upArrow) history.up(value);
+    else if (key.downArrow) history.down();
   };
 
-  const handleSubmit = (val) => {
-    let finalValue = val;
-    if (isCommandMode && filteredCommands.length > 0) {
-      const selected = filteredCommands[commandIndex]?.cmd;
-      if (selected) {
-        finalValue = selected;
-      }
-    }
+  const handleSubmit = (typed) => {
+    // «/mo» и Enter выполняют команду, выбранную в меню
+    const text = (matches[current]?.cmd || typed).trim();
+    if (!text) return;
+    const images = getImagesForSubmit(text, { imagesSupported, busy });
+    if (!images) return;
 
-    const trimmed = finalValue.trim();
-    if (!trimmed) return;
-
-    const images = getImagesForSubmit(finalValue, { imagesSupported, busy });
-    if (images === null) return;
-
-    setNotice(null);
-    pushHistory(trimmed);
-    setValue('');
-    setCommandIndex(0);
-    resetAttachments();
-
-    if (typeof onSend === 'function') {
-      onSend(trimmed, images);
-    }
+    history.push(text);
+    clearInput();
+    onSend(text, images);
   };
 
-  if (overlayOpen) {
-    return null;
-  }
+  if (overlayOpen) return null;
 
   return h(
     Box,
-    { flexDirection: 'column', width: '100%' },
-    queued.length > 0
-      ? h(
-          Box,
-          { flexDirection: 'column', paddingLeft: 1 },
-          queued.map((text, idx) =>
-            h(
-              Box,
-              { key: idx, flexDirection: 'row' },
-              h(Text, { color: t.subtle }, '⏳ '),
-              h(Text, { color: t.muted, dimColor: true }, text)
-            )
-          )
-        )
-      : null,
+    { flexDirection: 'column', width: '100%', marginTop: 1 },
+    queued.map((text, i) => h(Text, { key: `queued-${i}`, color: t.muted, dimColor: true }, ` … ${text}`)),
     attachments.length > 0
       ? h(
           Box,
-          { flexDirection: 'row', flexWrap: 'wrap', paddingLeft: 1, columnGap: 1 },
-          attachments.map(att =>
-            h(
-              Box,
-              { key: att.n, flexShrink: 0 },
-              h(Text, { color: t.muted }, `📎 ${att.label} · ${formatBytes(att.data?.length || 0)}`)
-            )
-          )
+          { flexWrap: 'wrap', paddingLeft: 1, columnGap: 1 },
+          attachments.map(({ n, label, data }) =>
+            h(Text, { key: n, color: t.muted }, `+ ${label} · ${formatBytes(data.length)}`))
         )
       : null,
     h(
       Box,
-      {
-        borderStyle: 'round',
-        borderColor: t.accent,
-        paddingX: 1,
-        width: '100%',
-        flexDirection: 'row'
-      },
-      h(Box, { width: 2, flexShrink: 0 }, h(Text, { color: t.accent }, '> ')),
+      // Две линии вместо рамки: выделенный мышью текст копируется без символов «│»
+      { borderStyle: 'single', borderLeft: false, borderRight: false, borderColor: t.faint, width: '100%' },
+      h(Box, { width: 2, flexShrink: 0 }, h(Text, { color: t.brandText }, '❯ ')),
       h(
         Box,
-        { flexGrow: 1, flexShrink: 1, flexDirection: 'column' },
+        { flexGrow: 1, flexShrink: 1 },
         h(PromptInput, {
           key: `input-${inputKey}`,
           value,
-          onChange: handleInputChange,
+          onChange: handleChange,
           onSubmit: handleSubmit,
           placeholder: busy
             ? 'Напишите — сообщение будет добавлено к текущему ответу'
             : 'Спросите что-нибудь, / — команды, Ctrl+V — картинка',
-          focus: !overlayOpen,
-          showCursor: !overlayOpen,
-          width,
-          maxLines
+          width: Math.max(10, columns - 2),
+          maxLines: Math.max(3, Math.min(10, Math.floor(rows / 3)))
         }),
         h(InputKeys, { key: `keys-${inputKey}`, onInput: handleKey })
       )
     ),
-    notice
-      ? h(
-          Box,
-          { paddingLeft: 1 },
-          h(Text, { color: t.warning }, notice)
-        )
-      : null,
-    isCommandMode
-      ? h(CommandMenu, { filteredCommands, commandIndex })
-      : null
+    notice ? h(Text, { color: t.warning }, `  ${notice}`) : null,
+    isCommand ? h(CommandMenu, { commands: matches, selected: current }) : null
   );
 }

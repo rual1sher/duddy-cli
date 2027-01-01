@@ -114,7 +114,7 @@ test('helpLines(session) для ollama не содержит /usage', () => {
   assert.strictEqual(text.includes('/usage'), false, 'helpLines для ollama не должен содержать /usage');
   assert.strictEqual(text.includes('/login'), false, 'helpLines для ollama не должен содержать /login');
   assert.ok(text.includes('/effort'), 'helpLines для ollama с thinking: true должен содержать /effort');
-  assert.ok(text.includes('⚡ Доступные слеш-команды:'));
+  assert.ok(text.includes('◆ Доступные слеш-команды:'));
 
   const orLines = helpLines({ provider: 'openrouter', model: 'anthropic/claude-3.7-sonnet' });
   const orText = orLines.join('\n');

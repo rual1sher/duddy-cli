@@ -1,116 +1,74 @@
-/** @fileoverview Нечёткая замена фрагментов текста в файлах */
+/** @fileoverview Замена фрагмента, даже если модель чуть ошиблась в пробелах или переводах строк */
 
 /**
- * Counts non-overlapping occurrences of needle in haystack
- */
-export function countOccurrences(haystack, needle) {
-  if (!needle) return 0;
-  let count = 0;
-  let pos = 0;
-  while ((pos = haystack.indexOf(needle, pos)) !== -1) {
-    count++;
-    pos += needle.length;
-  }
-  return count;
-}
-
-/**
- * Multi-tier resilient string replacement for AI tool calling.
- * Handles exact matches, CRLF/LF normalization, trimmed edge differences,
- * and line-by-line whitespace/indentation tolerant matches.
+ * Ищет фрагмент всё менее строгими способами и останавливается на первом, который что-то нашёл.
+ *
+ * @param {string} original - Текст файла
+ * @param {string} oldContent - Что заменить (не пустое)
+ * @param {string} newContent - На что заменить
+ * @returns {{ count: number, content?: string }} count — сколько совпадений, content есть только при одном
  */
 export function fuzzyReplace(original, oldContent, newContent) {
-  if (!oldContent || typeof oldContent !== 'string') {
-    return { success: false, reason: 'empty_old_content' };
+  // 1. Точное совпадение
+  const exact = replaceOnce(original, oldContent, newContent);
+  if (exact.count > 0) return exact;
+
+  // Дальше сравниваем с переводами строк \n, а в конце возвращаем файлу его \r\n
+  const result = replaceLoosely(toLf(original), toLf(oldContent), toLf(newContent));
+  if (result.count === 1 && original.includes('\r\n')) {
+    result.content = result.content.replace(/\n/g, '\r\n');
   }
+  return result;
+}
 
-  // Tier 1: Exact match
-  if (original.includes(oldContent)) {
-    const count = countOccurrences(original, oldContent);
-    if (count > 1) {
-      return { success: false, reason: 'ambiguous', count };
-    }
-    return { success: true, content: original.replace(oldContent, () => newContent), method: 'exact' };
+function replaceLoosely(text, oldText, newText) {
+  // 2. Отличались только переводы строк
+  const normalized = replaceOnce(text, oldText, newText);
+  if (normalized.count > 0) return normalized;
+
+  // 3. Фрагмент — это весь файл
+  if (text.trim() === oldText.trim()) return { count: 1, content: newText };
+
+  // 4. Лишние пробелы и пустые строки по краям фрагмента
+  const trimmed = replaceOnce(text, oldText.trim(), newText.trim());
+  if (trimmed.count > 0) return trimmed;
+
+  // 5. Построчно: сначала без пробелов в конце строк, потом и без отступов
+  for (const clean of [line => line.trimEnd(), line => line.trim()]) {
+    const byLines = replaceLines(text, oldText, newText, clean);
+    if (byLines.count > 0) return byLines;
   }
+  return { count: 0 };
+}
 
-  const isCrlf = original.includes('\r\n');
-  const normOriginal = original.replace(/\r\n/g, '\n');
-  const normOld = oldContent.replace(/\r\n/g, '\n');
-  const normNew = newContent.replace(/\r\n/g, '\n');
+/** Заменяет фрагмент, если он встречается ровно один раз */
+function replaceOnce(text, oldText, newText) {
+  const parts = text.split(oldText);
+  const count = parts.length - 1;
+  return count === 1 ? { count, content: parts.join(newText) } : { count };
+}
 
-  // Tier 2: CRLF-normalized match
-  if (normOriginal.includes(normOld)) {
-    const count = countOccurrences(normOriginal, normOld);
-    if (count > 1) {
-      return { success: false, reason: 'ambiguous', count };
-    }
-    const res = normOriginal.replace(normOld, () => normNew);
-    return { success: true, content: isCrlf ? res.replace(/\n/g, '\r\n') : res, method: 'crlf-normalized' };
-  }
+/** Ищет подряд идущие строки, сравнивая их после обработки функцией clean */
+function replaceLines(text, oldText, newText, clean) {
+  const lines = text.split('\n');
+  const cleanLines = lines.map(clean);
+  const wanted = withoutBlankEdges(oldText.split('\n')).map(clean);
 
-  // Tier 3: Whole-file match (trimmed)
-  if (normOriginal.trim() === normOld.trim()) {
-    return { success: true, content: isCrlf ? normNew.replace(/\n/g, '\r\n') : normNew, method: 'whole-file' };
-  }
+  const matches = cleanLines.flatMap((_, start) => {
+    const fits = start + wanted.length <= lines.length;
+    return fits && wanted.every((line, i) => cleanLines[start + i] === line) ? [start] : [];
+  });
+  if (matches.length !== 1) return { count: matches.length };
 
-  // Tier 4: Trimmed edges match (leading/trailing newlines/spaces)
-  const trimmedOld = normOld.trim();
-  if (trimmedOld && normOriginal.includes(trimmedOld)) {
-    const count = countOccurrences(normOriginal, trimmedOld);
-    if (count > 1) {
-      return { success: false, reason: 'ambiguous', count };
-    }
-    const res = normOriginal.replace(trimmedOld, () => normNew.trim());
-    return { success: true, content: isCrlf ? res.replace(/\n/g, '\r\n') : res, method: 'trimmed-edges' };
-  }
+  lines.splice(matches[0], wanted.length, newText);
+  return { count: 1, content: lines.join('\n') };
+}
 
-  // Tier 5: Line-by-line whitespace-tolerant match (trimEnd & trim)
-  const origLines = normOriginal.split('\n');
-  const oldLines = normOld.split('\n');
+function withoutBlankEdges(lines) {
+  const isFilled = line => line.trim() !== '';
+  return lines.slice(lines.findIndex(isFilled), lines.findLastIndex(isFilled) + 1);
+}
 
-  let startOld = 0;
-  while (startOld < oldLines.length && !oldLines[startOld].trim()) startOld++;
-  let endOld = oldLines.length - 1;
-  while (endOld >= startOld && !oldLines[endOld].trim()) endOld--;
-
-  if (startOld <= endOld) {
-    const searchLines = oldLines.slice(startOld, endOld + 1);
-    const searchLen = searchLines.length;
-
-    for (const mode of ['trimEnd', 'trim']) {
-      const matches = [];
-      for (let i = 0; i <= origLines.length - searchLen; i++) {
-        let match = true;
-        for (let j = 0; j < searchLen; j++) {
-          const l1 = origLines[i + j][mode]();
-          const l2 = searchLines[j][mode]();
-          if (l1 !== l2) {
-            match = false;
-            break;
-          }
-        }
-        if (match) {
-          matches.push(i);
-        }
-      }
-
-      if (matches.length > 1) {
-        return { success: false, reason: 'ambiguous', count: matches.length };
-      }
-
-      if (matches.length === 1) {
-        const matchIdx = matches[0];
-        const newLines = normNew.split('\n');
-        const replacedLines = [
-          ...origLines.slice(0, matchIdx),
-          ...newLines,
-          ...origLines.slice(matchIdx + searchLen)
-        ];
-        const res = replacedLines.join('\n');
-        return { success: true, content: isCrlf ? res.replace(/\n/g, '\r\n') : res, method: `fuzzy-lines-${mode}` };
-      }
-    }
-  }
-
-  return { success: false, reason: 'not_found' };
+function toLf(text) {
+  return text.replace(/\r\n/g, '\n');
 }

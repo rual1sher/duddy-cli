@@ -1,6 +1,4 @@
-/**
- * @fileoverview Слеш-команды сессии Duddy, видимость по провайдеру и модели, справочный экран
- */
+/** @fileoverview Список слэш-команд и справка /help */
 
 import { paint } from '../../render/theme.js';
 import { getProvider } from '../../llm/providers.js';
@@ -21,53 +19,44 @@ export const AVAILABLE_COMMANDS = [
 ];
 
 /**
- * Команды, которые имеют смысл для текущей сессии.
- * Локальный провайдер (Ollama): нет /login и /usage. /effort — только если модель умеет рассуждать.
+ * Команды, которые имеют смысл сейчас: у Ollama нет входа и лимитов, а /effort нужен
+ * только моделям с рассуждениями.
  *
- * @param {object} [session] - Текущая сессия Duddy
- * @returns {Array<{ cmd: string, desc: string }>} Список доступных команд
+ * @param {object} session
+ * @returns {Array<{ cmd: string, desc: string }>}
  */
 export function commandsFor(session) {
-  const provider = getProvider(session?.provider);
-  const isLocal = Boolean(provider?.local);
-  const modelInfo = findModel(session?.model);
+  const isLocal = Boolean(getProvider(session?.provider).local);
+  const thinking = findModel(session?.model)?.thinking;
+  // Про локальную модель должно быть известно точно, облачной верим, пока не сказано обратное
+  const canThink = isLocal ? thinking === true : thinking !== false;
 
-  const showEffort = isLocal
-    ? modelInfo?.thinking === true
-    : modelInfo?.thinking !== false;
-
-  return AVAILABLE_COMMANDS.filter((item) => {
-    if (isLocal && (item.cmd === '/login' || item.cmd === '/usage')) {
-      return false;
-    }
-    if (item.cmd === '/effort' && !showEffort) {
-      return false;
-    }
-    return true;
-  });
+  const hidden = new Set();
+  if (isLocal) hidden.add('/login').add('/usage');
+  if (!canThink) hidden.add('/effort');
+  return AVAILABLE_COMMANDS.filter(({ cmd }) => !hidden.has(cmd));
 }
 
 /**
- * Формирует строки справки по слеш-командам и возможностям агента.
+ * Строки команды /help.
  *
- * @param {object} [session] - Текущая сессия Duddy
- * @returns {string[]} Массив строк справки
+ * @param {object} [session]
+ * @returns {string[]}
  */
 export function helpLines(session) {
-  const lines = [
-    paint('accent').bold('⚡ Доступные слеш-команды:')
+  const title = paint('accent').bold;
+  const subtle = paint('subtle');
+  return [
+    title('◆ Доступные слеш-команды:'),
+    ...commandsFor(session).map(({ cmd, desc }) => `  ${paint('warning')(cmd.padEnd(16))} ${subtle('—')} ${desc}`),
+    '',
+    subtle('Подсказки:'),
+    subtle('  / — команды'),
+    subtle('  Shift+Tab — режим: обычный → правки без подтверждения → план → авто'),
+    subtle('  Esc — прервать ответ / очистить ввод'),
+    subtle('  Ctrl+C ×2 — выход'),
+    '',
+    title('◆ Файловые операции (AI Agent):'),
+    subtle('  Попросите создать/прочитать/изменить файл — Duddy спросит подтверждение.')
   ];
-  for (const item of commandsFor(session)) {
-    lines.push(`  ${paint('warning')(item.cmd.padEnd(16))} ${paint('subtle')('—')} ${item.desc}`);
-  }
-  lines.push('');
-  lines.push(paint('subtle')('💡 Подсказки:'));
-  lines.push(paint('subtle')('  / — команды'));
-  lines.push(paint('subtle')('  Shift+Tab — режим: обычный → правки без подтверждения → план → авто'));
-  lines.push(paint('subtle')('  Esc — прервать ответ / очистить ввод'));
-  lines.push(paint('subtle')('  Ctrl+C ×2 — выход'));
-  lines.push('');
-  lines.push(paint('accent').bold('🛠️  Файловые операции (AI Agent):'));
-  lines.push(paint('subtle')('  Попросите создать/прочитать/изменить файл — Duddy спросит подтверждение.'));
-  return lines;
 }

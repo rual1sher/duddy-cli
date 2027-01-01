@@ -40,11 +40,6 @@ export function openRouterLimitLines(keyInfo) {
       `  Бесплатные запросы OpenRouter за день: ${makeProgressBar(pct)}  ` +
         `${shownUsed} из ${limit}${statusTail}${resetTail}`
     );
-    if (remaining <= 0 && limit < 1000) {
-      lines.push(
-        chalk.dim('  ↳ лимит общий для всех :free моделей; после покупки $10 кредитов — 1000 запросов в день')
-      );
-    }
   }
 
   if (keyInfo?.limit) {
@@ -66,6 +61,22 @@ export function openRouterLimitLines(keyInfo) {
   }
 
   return lines;
+}
+
+/**
+ * Строки о балансе ключа Duddy Provider.
+ *
+ * @param {{ limit: number|null, usage: number }|null} info
+ * @returns {string[]}
+ */
+function duddyBalanceLines(info) {
+  if (!info) return [chalk.dim('  Баланс Duddy сейчас узнать не удалось')];
+  // Копейки важны: один запрос часто стоит меньше цента
+  const usd = (value) => `$${value.toFixed(4)}`;
+  if (info.limit === null) return [`  Потрачено: ${usd(info.usage)}`];
+  const pct = info.limit > 0 ? Math.min(100, Math.round((info.usage / info.limit) * 100)) : 100;
+  const rest = Math.max(0, info.limit - info.usage);
+  return [`  Баланс: ${makeProgressBar(pct)}  осталось ${usd(rest)} из ${usd(info.limit)}`];
 }
 
 /**
@@ -97,9 +108,10 @@ function formatRateSide(remaining, limit, unit) {
  */
 export async function usageLines(session) {
   const config = loadConfig();
+  const isDuddy = session.provider === 'duddy';
   const orKey = getProviderKey('openrouter', config) || (session.provider === 'openrouter' ? session.apiKey : '');
   let keyInfo = session.keyInfo;
-  if (orKey) {
+  if (orKey && !isDuddy) {
     try {
       const fresh = await fetchKeyInfo(orKey, 'openrouter');
       keyInfo = fresh ?? session.keyInfo;
@@ -113,12 +125,13 @@ export async function usageLines(session) {
   const today = new Date().toISOString().slice(0, 10);
 
   const lines = [
-    paint('accent').bold(`📊 Лимиты · ${session.model}`),
+    paint('accent').bold(`◆ Лимиты · ${session.model}`),
     ''
   ];
 
   let hasFreeDaily = false;
-  let hasBalance = false;
+  let hasBalance = isDuddy;
+  if (isDuddy) lines.push(...duddyBalanceLines(await fetchKeyInfo(session.apiKey, 'duddy')));
 
   // Строки 2-4: лимиты OpenRouter
   if (session.provider === 'openrouter' && keyInfo) {

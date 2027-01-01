@@ -382,3 +382,48 @@ test('errorHint: подсказки для 429 по free-models-per-day, free-mo
     'Превышен лимит запросов для этой модели — подождите или выберите другую через /model'
   );
 });
+
+/** Так OpenRouter сообщает, что перегружен поставщик модели */
+function overloadError() {
+  return Object.assign(new Error('429 Provider returned error'), {
+    status: 429,
+    error: { message: 'Provider returned error', metadata: { provider_name: 'PrimeIntellect' } }
+  });
+}
+
+test('streamWithRetry: перегрузка поставщика → свои паузы, onWait с overloaded, потом успех', async () => {
+  let calls = 0;
+  const waits = [];
+  const result = await streamWithRetry(async () => {
+    calls++;
+    if (calls < 3) throw overloadError();
+    return 'ok';
+  }, { delays: [], overloadDelays: [1, 2, 3], onWait: info => waits.push(info) });
+  assert.strictEqual(result, 'ok');
+  assert.deepStrictEqual(waits.map(({ ms, overloaded }) => [ms, overloaded]), [[1, true], [2, true]]);
+});
+
+test('streamWithRetry: перегрузка не прошла за 3 повтора → ошибка с понятной подсказкой', async () => {
+  const { errorHint } = await import('../src/llm/errors.js');
+  let calls = 0;
+  const err = await streamWithRetry(async () => {
+    calls++;
+    throw overloadError();
+  }, { overloadDelays: [1, 1, 1] }).catch(e => e);
+  assert.strictEqual(calls, 4);
+  assert.match(errorHint(err, { provider: 'openrouter', apiKey: 'k' }), /ваш лимит ни при чём/);
+});
+
+test('streamWithRetry: Esc прерывает ожидание перегруженного поставщика', async () => {
+  const ac = new AbortController();
+  const run = streamWithRetry(async () => { throw overloadError(); }, {
+    signal: ac.signal, overloadDelays: [60000], onWait: () => setTimeout(() => ac.abort(), 5)
+  });
+  await assert.rejects(run, { name: 'AbortError' });
+});
+
+test('дневной лимит не считается перегрузкой, даже если назван поставщик', () => {
+  const err = overloadError();
+  err.message = 'Rate limit exceeded: free-models-per-day.';
+  assert.strictEqual(isTransientError(err), false);
+});

@@ -16,18 +16,14 @@ import { makeProgressBar } from './reportFormat.js';
 export async function contextLines(session) {
   if (!session.contextLength) {
     try {
-      session.contextLength = await getModelContextLength(
-        session.model,
-        session.provider,
-        session.apiKey
-      );
+      session.contextLength = await getModelContextLength(session.model, session.provider, session.apiKey);
     } catch {}
   }
 
   const maxContext = session.contextLength || 1000000;
 
   const lines = [
-    paint('accent').bold(`🧠 Контекст (${session.model})`),
+    paint('accent').bold(`◆ Контекст (${session.model})`),
     ''
   ];
 
@@ -42,7 +38,7 @@ export async function contextLines(session) {
     const contextUsedPct = Math.min(100, Math.max(0, Math.round((lastTokens / maxContext) * 100)));
 
     lines.push(
-      chalk.bold(`  🧠 Окно контекста (${paint('accent')(session.model)}):`),
+      chalk.bold(`  ◆ Окно контекста (${paint('accent')(session.model)}):`),
       '  ' +
         makeProgressBar(contextUsedPct) +
         chalk.dim('  ·  ') +

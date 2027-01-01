@@ -3,6 +3,7 @@ import ora from 'ora';
 import { AnimatedTerminalRenderer, formatDuration } from './formatter.js';
 import { recordRequest } from '../models/limits.js';
 import { theme, paint } from './theme.js';
+import { activeTime } from '../tools/approval.js';
 
 /**
  * Вычисляет количество дефисов для заголовка ответа, чтобы строка не выходила за границы терминала.
@@ -50,8 +51,7 @@ export function createPlainRenderer(session, { interactive, toolCtx } = {}) {
       : session.model;
 
   const spinnerText = () => {
-    const pausedMs = (activeToolCtx || resultRenderer?.toolCtx || session?.toolCtx)?.approvalWaitMs || 0;
-    const elapsed = Math.max(0, Date.now() - startedAt - pausedMs);
+    const elapsed = activeTime(startedAt, activeToolCtx || session.toolCtx);
     return paint('accent').bold(`Duddy ${phaseText}… `) +
       paint('subtle')(`${formatDuration(elapsed)} · ${modelLabel()}`) +
       paint('subtle')(' · Ctrl+C — прервать');
@@ -93,6 +93,8 @@ export function createPlainRenderer(session, { interactive, toolCtx } = {}) {
         }
       } else if (phase === 'ratelimit') {
         phaseText = 'ждёт минутный лимит OpenRouter';
+      } else if (phase === 'overloaded') {
+        phaseText = 'ждёт: поставщик модели перегружен';
         if (!startedStreaming && spinner && !spinner.isSpinning) {
           spinner.text = spinnerText();
           spinner.start();
@@ -142,7 +144,7 @@ export function createPlainRenderer(session, { interactive, toolCtx } = {}) {
       if (wasSpinning) {
         spinner.stop();
       }
-      console.log(paint('warning')(`⚠️  ${msg}`));
+      console.log(paint('warning')(`⚠ ${msg}`));
       if (wasSpinning) {
         spinner.text = spinnerText();
         spinner.start();
@@ -153,7 +155,7 @@ export function createPlainRenderer(session, { interactive, toolCtx } = {}) {
       if (spinner && spinner.isSpinning) {
         spinner.stop();
       }
-      console.log(paint('accent')(`\n⚙️  [Инструмент: ${chalk.bold(name)}]`));
+      console.log(paint('accent')(`\n⏺ ${chalk.bold(name)}`));
     },
 
     onToolResult() {},
@@ -177,7 +179,7 @@ export function createPlainRenderer(session, { interactive, toolCtx } = {}) {
       colored = paint('warning')(line);
     } else {
       // info
-      if (text.includes('📖') || text.includes('📂')) {
+      if (text.startsWith('→ ')) {
         colored = paint('accent')(line);
       } else {
         colored = chalk.dim(line);
@@ -207,6 +209,8 @@ export function createPlainRenderer(session, { interactive, toolCtx } = {}) {
           const rawLine = `+ ${item.text || ''}`;
           const truncated = rawLine.slice(0, 140);
           console.log('  ' + chalk.hex(t.diffAddFg).bgHex(t.diffAddBg)(truncated));
+        } else if (item.kind === 'command') {
+          console.log('    ' + paint('accent')(item.text));
         } else if (item.kind === 'warn') {
           console.log('  ' + paint('warning')(item.text));
         } else if (item.kind === 'info') {
@@ -217,9 +221,12 @@ export function createPlainRenderer(session, { interactive, toolCtx } = {}) {
       }
     }
 
+    const ask = preview?.some(item => item.kind === 'command')
+      ? 'Выполнить команду?'
+      : `Применить ${name} для ${relPath}?`;
     const question = sensitive
-      ? `Применить ${name} для ${relPath}? [y] да · [n] нет: `
-      : `Применить ${name} для ${relPath}? [y] да · [a] ${scope === 'command' ? 'да для этой команды' : 'да для всей сессии'} · [n] нет: `;
+      ? `${ask} [y] да · [n] нет: `
+      : `${ask} [y] да · [a] ${scope === 'command' ? 'да для этой команды' : 'да для всей сессии'} · [n] нет: `;
     process.stdout.write(question);
 
     const wasRaw = process.stdin.isRaw;

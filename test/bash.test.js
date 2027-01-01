@@ -266,7 +266,7 @@ test('requestApproval: обычные файлы по-прежнему подт�
 
 test('отображение bash: команда в заголовке, последние строки вывода', () => {
   const start = describeToolStart('bash', { command: 'npm test\nnpm run lint' });
-  assert.strictEqual(start.target, 'npm test');
+  assert.strictEqual(start.target, 'npm test (+1 строка)');
 
   const done = describeToolResult('bash', { command: 'npm test' }, Array.from({ length: 10 }, (_, i) => `line ${i}`).join('\n'), true);
   assert.strictEqual(done.summary, '10 строк');

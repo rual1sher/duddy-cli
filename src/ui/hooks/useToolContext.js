@@ -1,67 +1,51 @@
-/**
- * @fileoverview Контекст исполнения инструментов и подтверждения операций пользователем
- */
+/** @fileoverview Связь инструментов с экраном: режим разрешений, логи и диалог подтверждения */
 
 import { useRef, useState, useCallback } from 'react';
 import { applyMode } from '../../agent/modes.js';
 
 /**
- * Создает контекст инструментов и связывает его с сессией при каждом рендере
- *
  * @param {object} params
- * @param {object} params.session - Текущая сессия
- * @param {React.MutableRefObject<Array>} params.liveToolsRef - Реф списка активных инструментов
- * @param {Function} params.setLiveTools - Сеттер списка активных инструментов
- * @param {Function} params.setOverlay - Сеттер активного оверлея
- * @returns {{ toolCtxRef: React.MutableRefObject<object>, mode: string, setMode: (m: string) => void }}
+ * @param {object} params.session
+ * @param {React.MutableRefObject<Array>} params.liveToolsRef - Инструменты, которые сейчас работают
+ * @param {Function} params.setLiveTools
+ * @param {Function} params.setOverlay
+ * @returns {{ toolCtxRef: React.MutableRefObject<object>, mode: string, setMode: (mode: string) => void }}
  */
 export function useToolContext({ session, liveToolsRef, setLiveTools, setOverlay }) {
-  const initialMode = session.autoApprove ? 'auto' : 'default';
-  const [mode, setModeState] = useState(initialMode);
-
+  const [mode, setModeState] = useState(session.autoApprove ? 'auto' : 'default');
   const toolCtxRef = useRef(null);
-  if (!toolCtxRef.current) {
-    toolCtxRef.current = applyMode({
-      allowedCommands: new Set(),
-      canPrompt: true,
-      log: (level, text) => {
-        const prev = liveToolsRef.current;
-        if (prev.length === 0) return;
-        const last = prev[prev.length - 1];
-        const updated = {
-          ...last,
-          logs: [...(last.logs || []), { level, text }]
-        };
-        const next = [...prev.slice(0, -1), updated];
-        liveToolsRef.current = next;
-        setLiveTools(next);
-      },
-      approve: ({ name, relPath, preview, sensitive, scope }) => {
-        return new Promise((resolve) => {
-          setOverlay({
-            kind: 'approval',
-            name,
-            relPath,
-            preview,
-            sensitive,
-            scope,
-            onResolve: (choice) => {
-              setOverlay(null);
-              resolve(choice);
-            }
-          });
-        });
-      }
-    }, initialMode);
-  }
 
-  const setMode = useCallback((m) => {
-    applyMode(toolCtxRef.current, m);
-    setModeState(m);
+  /** Лог относится к инструменту, который начался последним */
+  const log = (level, text) => {
+    const last = liveToolsRef.current.at(-1);
+    if (!last) return;
+    const tools = [...liveToolsRef.current.slice(0, -1), { ...last, logs: [...last.logs, { level, text }] }];
+    liveToolsRef.current = tools;
+    setLiveTools(tools);
+  };
+
+  /** Открывает диалог и ждёт ответа: 'yes', 'all' или 'no' */
+  const approve = (request) => new Promise((resolve) => {
+    setOverlay({
+      kind: 'approval',
+      ...request,
+      onResolve: (choice) => {
+        setOverlay(null);
+        resolve(choice);
+      }
+    });
+  });
+
+  // Контекст один на всю сессию: в нём копятся разрешения пользователя
+  toolCtxRef.current ??= applyMode({ allowedCommands: new Set(), canPrompt: true, log, approve }, mode);
+
+  const setMode = useCallback((next) => {
+    applyMode(toolCtxRef.current, next);
+    setModeState(next);
   }, []);
 
+  // Через контекст режим меняет и сам инструмент: ответ «на всю сессию» включает acceptEdits
   toolCtxRef.current.setMode = setMode;
-
   session.toolCtx = toolCtxRef.current;
 
   return { toolCtxRef, mode, setMode };

@@ -1,166 +1,135 @@
-/**
- * @fileoverview Команды управления моделями (/model) в TUI Duddy
- */
+/** @fileoverview Команда /model: выбор модели из списка или по имени */
 
-import { selectModel } from '../../session/session-actions.js';
 import { warmupLocalModel } from '../../llm/warmup.js';
 import { getProvider, detectProviderForModel } from '../../llm/providers.js';
-import { checkOllamaServer } from '../../models/ollama.js';
 import { findModel, listModels, clearCatalogCache } from '../../models/catalog.js';
-import { loadConfig } from '../../session/config.js';
+import { checkOllamaServer } from '../../models/ollama.js';
 import { UNAVAILABLE_REASONS } from '../../models/status.js';
+import { loadConfig } from '../../session/config.js';
+import { selectModel } from '../../session/session-actions.js';
+
+/** Выбирает модель. Если для неё нужен вход, предлагает войти и пробует ещё раз */
+async function applyModelChoice(id, provider, { session, addNote, openLoginPicker, mode }) {
+  const apply = async (providerId) => {
+    const result = await selectModel(session, id, providerId);
+    if (result.ok) {
+      addNote('success', result.message);
+      warmupLocalModel(session, { mode });
+    }
+    return result;
+  };
+
+  const { ok, needsLogin, message } = await apply(provider);
+  if (needsLogin) openLoginPicker(() => apply(needsLogin));
+  else if (!ok) addNote('warn', message);
+}
+
+/** Определяет, у какого провайдера искать модель с таким именем */
+async function resolveModel(name, currentModel) {
+  if (/^ollama[/:]/.test(name)) {
+    return { id: name.replace(/^ollama[/:]/, ''), provider: 'ollama' };
+  }
+  if (name.toLowerCase() === 'ollama') {
+    const { runningModels, models } = await checkOllamaServer();
+    return { id: runningModels[0]?.id || models[0]?.id || currentModel, provider: 'ollama' };
+  }
+
+  const known = findModel(name);
+  if (known) return { id: name, provider: known.provider };
+
+  // Имена моделей Ollama ничем не отличаются от других, поэтому спрашиваем сервер
+  const { models } = await checkOllamaServer();
+  const local = models.find(model => model.id.startsWith(name));
+  return local
+    ? { id: local.id, provider: 'ollama' }
+    : { id: name, provider: detectProviderForModel(name) };
+}
 
 /**
- * Применяет выбор модели с повторной попыткой после авторизации при необходимости.
+ * /model <имя>
  *
- * @param {string} id - Идентификатор модели
- * @param {string} provider - Идентификатор провайдера
- * @param {object} ctx - Контекст команд TUI
+ * @param {string} name
+ * @param {object} ctx
  * @returns {Promise<void>}
  */
-export async function applyModelChoice(id, provider, ctx) {
-  const { session, addNote, openLoginPicker, mode } = ctx;
-  const res = await selectModel(session, id, provider);
-  if (res.needsLogin) {
-    openLoginPicker(async () => {
-      const retry = await selectModel(session, id, res.needsLogin);
-      if (retry.ok) {
-        addNote('success', retry.message);
-        if (getProvider(session.provider)?.local) {
-          warmupLocalModel(session, { mode: mode || 'default' });
-        }
-      }
-    });
+export async function changeModel(name, ctx) {
+  const { id, provider } = await resolveModel(name, ctx.session.model);
+  if (!id && name.toLowerCase() === 'ollama') {
+    ctx.addNote('warn', 'В Ollama нет запущенных моделей (ollama ps пуст). Запустите: ollama run <модель>');
     return;
   }
-  if (res.ok) {
-    addNote('success', res.message);
-    if (getProvider(session.provider)?.local) {
-      warmupLocalModel(session, { mode: mode || 'default' });
-    }
+  await applyModelChoice(id, provider, ctx);
+}
+
+/** Объясняет, почему список моделей пуст */
+function explainNoModels(running, addNote) {
+  if (running) {
+    addNote('warn', 'В Ollama нет установленных или запущенных моделей (ollama ps пуст).',
+      'Запустите модель в консоли: ollama run <модель>');
   } else {
-    addNote('warn', res.message);
+    addNote('warn', 'Локальная Ollama не запущена (http://localhost:11434). Запустите: ollama serve',
+      'Для облачных моделей выполните /login');
   }
 }
 
-/**
- * Переключает модель по указанному идентификатору.
- *
- * @param {string} arg - Аргумент команды с идентификатором модели
- * @param {object} ctx - Контекст команд TUI
- * @returns {Promise<void>}
- */
-export async function changeModel(arg, ctx) {
-  let target = (arg || '').trim();
-  let provId = null;
+/** Строка списка для одной модели */
+function toPickerItem(model, currentId, showProvider) {
+  let reason;
+  if (model.unavailable) reason = UNAVAILABLE_REASONS[model.unavailable];
+  else if (model.busy) reason = 'перегружена сейчас — попробуйте позже';
 
-  if (target.startsWith('ollama/') || target.startsWith('ollama:')) {
-    provId = 'ollama';
-    target = target.replace(/^ollama[\/:]/, '');
-  } else if (target.toLowerCase() === 'ollama') {
-    provId = 'ollama';
-    const status = await checkOllamaServer();
-    target = status.runningModels[0]?.id || status.models[0]?.id || ctx.session.model;
-    if (!target) {
-      ctx.addNote('warn', 'В Ollama нет запущенных моделей (ollama ps пуст). Запустите: ollama run <модель>');
-      return;
-    }
-  } else {
-    provId = findModel(target)?.provider;
-    if (!provId) {
-      const status = await checkOllamaServer();
-      const inOllama = status.models.find(m => m.id === target || m.id.startsWith(target));
-      if (inOllama) {
-        provId = 'ollama';
-        target = inOllama.id;
-      } else {
-        provId = detectProviderForModel(target);
-      }
-    }
-  }
-
-  await applyModelChoice(target, provId, ctx);
+  return {
+    label: model.running ? `${model.name} · запущен (ps)` : model.name,
+    hint: model.running ? `${model.id} · ollama ps` : model.id,
+    value: { id: model.id, provider: model.provider },
+    current: model.id === currentId,
+    group: showProvider ? getProvider(model.provider).title : undefined,
+    disabled: Boolean(model.unavailable),
+    reason
+  };
 }
 
 /**
- * Открывает интерактивное меню выбора модели.
+ * /model без аргумента: список моделей всех подключённых провайдеров.
  *
- * @param {object} ctx - Контекст команд TUI
+ * @param {object} ctx
  * @returns {Promise<void>}
  */
 export async function pickModel(ctx) {
   const { session, setOverlay, addNote } = ctx;
-  clearCatalogCache('ollama');
   setOverlay({ kind: 'loading', text: 'Загрузка моделей…' });
-  let models = [];
-  try {
-    models = await listModels(loadConfig());
-  } catch {
-    models = [];
-  }
+  // Локальные модели могли запустить или удалить только что
+  clearCatalogCache('ollama');
+  let models = await listModels(loadConfig()).catch(() => []);
 
-  if (!models || models.length === 0) {
-    const status = await checkOllamaServer();
-    if (status.running && status.models.length > 0) {
-      models = status.models;
-    } else {
+  if (models.length === 0) {
+    // Каталог мог не успеть получить ответ Ollama, пробуем ещё раз напрямую
+    const ollama = await checkOllamaServer();
+    models = ollama.models;
+    if (models.length === 0) {
       setOverlay(null);
-      if (status.running) {
-        addNote('warn', 'В Ollama нет установленных или запущенных моделей (ollama ps пуст).');
-        addNote('info', 'Запустите модель в консоли: ollama run <модель>');
-      } else {
-        addNote('warn', 'Локальная Ollama не запущена (http://localhost:11434). Запустите: ollama serve');
-        addNote('info', 'Для облачных моделей выполните /login');
-      }
+      explainNoModels(ollama.running, addNote);
       return;
     }
   }
 
-  // Группы по провайдерам, которые реально вернули модели (у Ollama ключа нет, есть только сервер)
-  const connected = [...new Set(models.map(m => m.provider))];
-
-  const cur = models.find(m => m.id === session.model);
-  const allModels = cur
-    ? models
-    : [
-        {
-          id: session.model,
-          name: session.model,
-          provider: session.provider || detectProviderForModel(session.model)
-        },
-        ...models
-      ];
-
-  const items = allModels.map(m => {
-    const disabled = Boolean(m.unavailable);
-    const busy = Boolean(m.busy);
-    let reason;
-    if (disabled) {
-      reason = UNAVAILABLE_REASONS[m.unavailable];
-    } else if (busy) {
-      reason = 'перегружена сейчас — попробуйте позже';
-    }
-    return {
-      label: m.running ? `${m.name} · запущен (ps)` : m.name,
-      hint: m.running ? `${m.id} · ollama ps` : m.id,
-      value: { id: m.id, provider: m.provider },
-      current: m.id === session.model,
-      group: connected.length > 1 ? getProvider(m.provider).title : undefined,
-      disabled,
-      busy,
-      reason
-    };
-  });
+  const showProvider = new Set(models.map(model => model.provider)).size > 1;
+  // Текущей модели может не быть в каталоге, но видеть её в списке нужно
+  if (!models.some(model => model.id === session.model)) {
+    const provider = session.provider || detectProviderForModel(session.model);
+    models.unshift({ id: session.model, name: session.model, provider });
+  }
+  const items = models.map(model => toPickerItem(model, session.model, showProvider));
 
   setOverlay({
     kind: 'picker',
-    title: `Выбор модели · доступно ${items.filter(it => !it.disabled).length} из ${items.length}`,
+    title: `Выбор модели · доступно ${items.filter(item => !item.disabled).length} из ${items.length}`,
     items,
     searchable: true,
     initialValue: session.model,
-    onSelect: async (val) => {
+    onSelect: async ({ id, provider }) => {
       setOverlay(null);
-      await applyModelChoice(val.id, val.provider, ctx);
+      await applyModelChoice(id, provider, ctx);
     },
     onCancel: () => setOverlay(null)
   });

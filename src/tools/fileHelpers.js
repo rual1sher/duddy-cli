@@ -1,60 +1,53 @@
 /**
- * @fileoverview Общие вспомогательные функции для файловых инструментов агента
+ * @fileoverview Общие функции файловых инструментов: проверка пути, кодировка, версия файла
  */
 
 import crypto from 'node:crypto';
-import { resolveSafePath, validateFilePath } from './safePath.js';
+import fs from 'node:fs/promises';
+import { resolveSafePath } from './safePath.js';
 import { classifyPath } from './sensitivePath.js';
+import { ToolError } from './toolError.js';
 
+// Больше за один раз read_file не отдаёт, а create_file такой файл не перезаписывает
 export const MAX_CHARS = 40000;
-export const SENSITIVE_WARNING =
-  'Файл может содержать секреты: с этим доступом модель и провайдер увидят его содержимое';
 
 const BINARY_PROBE_BYTES = 8192;
 const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-const FILE_TOOLS = new Set(['create_file', 'read_file', 'edit_file', 'delete_file']);
 
 /**
- * Проверяет безопасность путей и валидирует путь к файлу для файловых инструментов.
+ * Проверяет путь от модели: он внутри рабочей папки и не относится к настройкам duddy.
  *
- * @param {object} args - Аргументы инструмента
- * @param {string} toolName - Имя инструмента
- * @param {Function} log - Функция логирования
- * @param {object} [options] - Опции для resolveSafePath
- * @returns {Promise<{ fullPath?: string, relPath?: string, sensitive?: boolean, failure?: string }>}
+ * @param {string} [targetPath] - Путь от модели
+ * @param {object} [options] - Опции resolveSafePath
+ * @returns {Promise<{ fullPath: string, relPath: string, sensitive: boolean }>}
+ *   sensitive — по имени похоже на файл с секретами, нужно отдельное подтверждение
  */
-export async function resolveTarget(args, toolName, log, options) {
-  if (FILE_TOOLS.has(toolName)) {
-    const pathError = validateFilePath(args.path, toolName);
-    if (pathError) {
-      log('error', `✖ ${pathError}`);
-      return { failure: pathError };
-    }
-  }
-
-  const targetPath = toolName === 'list_dir' ? (args.path || '.') : args.path;
-  const { fullPath, relPath, realPath, error } = await resolveSafePath(targetPath, options);
-  if (error) {
-    log('error', '✖ ' + error);
-    return { failure: error };
-  }
-
+export async function resolveTarget(targetPath, options) {
+  const { fullPath, relPath, realPath } = await resolveSafePath(targetPath, options);
   const access = classifyPath(fullPath, realPath);
   if (access === 'forbidden') {
-    const denied = `Ошибка: Доступ запрещён — "${relPath}" относится к настройкам duddy с API-ключами.`;
-    log('error', `✖ ${denied}`);
-    return { failure: denied };
+    throw new ToolError(`Ошибка: Доступ запрещён — "${relPath}" относится к настройкам duddy с API-ключами.`);
   }
-
   return { fullPath, relPath, sensitive: access === 'sensitive' };
 }
 
-/**
- * Декодирует буфер как UTF-8 без замены повреждённых байтов.
- *
- * @param {Buffer} raw - Байты файла
- * @returns {string|null} Текст или null, если байты не являются валидным UTF-8
- */
+/** То же, что resolveTarget, но имя файла обязательно: пустой путь или '.' — это папка */
+export async function resolveFile(targetPath, options) {
+  if (typeof targetPath !== 'string' || ['', '.', './'].includes(targetPath.trim())) {
+    throw new ToolError(
+      `Ошибка: Не указано имя файла в параметре path (получено "${targetPath || ''}"). ` +
+      'Укажите путь к файлу, например: "index.html".'
+    );
+  }
+  return resolveTarget(targetPath, options);
+}
+
+/** Возвращает сведения о файле или null, если его нет */
+export function statOrNull(fullPath) {
+  return fs.stat(fullPath).catch(() => null);
+}
+
+/** Возвращает текст или null, если байты не в UTF-8 (обычное чтение молча испортило бы символы) */
 export function decodeUtf8(raw) {
   try {
     return STRICT_UTF8.decode(raw);
@@ -63,73 +56,36 @@ export function decodeUtf8(raw) {
   }
 }
 
-/**
- * Проверяет наличие NUL-байта, аналогично git для определения бинарных файлов.
- *
- * @param {Buffer} raw - Байты файла
- * @returns {boolean} true, если файл бинарный
- */
+/** Бинарный файл определяется по нулевому байту в начале, как в git */
 export function isBinary(raw) {
   return raw.subarray(0, BINARY_PROBE_BYTES).includes(0);
 }
 
-/**
- * Вычисляет SHA-256 хеш содержимого файла для проверки полного чтения.
- *
- * @param {Buffer|string} data - Содержимое файла
- * @returns {string} Хеш в шестнадцатеричном формате
- */
+/** Отпечаток содержимого: по нему видно, изменился ли файл */
 export function contentHash(data) {
   return crypto.createHash('sha256').update(data).digest('hex');
 }
 
-/**
- * Запоминает, что модель видела эту точную версию файла в текущем ходе.
- *
- * @param {object} ctx - Контекст исполнения инструментов
- * @param {string} fullPath - Абсолютный путь к файлу
- * @param {Buffer|string} data - Содержимое файла
- */
+/** Запоминает, что модель в этом ходе видела файл целиком, именно в этой версии */
 export function rememberFullRead(ctx, fullPath, data) {
   ctx.fullyRead ??= new Map();
   ctx.fullyRead.set(fullPath, contentHash(data));
 }
 
 /**
- * Возвращает причину, почему create_file не может заменить файл, который модель не прочитала целиком.
+ * Проверяет перед записью, что файл не изменился, пока был открыт диалог подтверждения.
  *
- * @param {string} relPath - Относительный путь к файлу
- * @param {string|null} text - Текущий текст файла или null, если он не в UTF-8
- * @returns {string|null} Сообщение об ошибке или null, если перезапись разрешена
+ * @param {string} fullPath - Абсолютный путь
+ * @param {string} relPath - Путь для сообщения
+ * @param {Buffer|null} original - Содержимое до диалога, null — файла не было
  */
-export function overwriteBlockedReason(relPath, text) {
-  if (text === null) {
-    return (
-      `Ошибка: ${relPath} не текст в UTF-8, create_file его не заменяет: содержимое было бы потеряно. ` +
-      'Если замена нужна, сначала удали файл через delete_file.'
+export async function checkUnchanged(fullPath, relPath, original) {
+  const current = await fs.readFile(fullPath).catch(() => null);
+  const same = original ? current?.equals(original) : current === null;
+  if (!same) {
+    throw new ToolError(
+      `Ошибка: ${relPath} изменился, пока ждали подтверждения, запись отменена. ` +
+      'Прочитай файл заново и повтори правку.'
     );
   }
-  if (text.length > MAX_CHARS) {
-    return (
-      `Ошибка: ${relPath} длиннее ${MAX_CHARS} символов, create_file его не заменяет: ` +
-      'так легко потерять часть, которую модель не видела. Меняй файл через edit_file. ' +
-      'Если нужна полная замена, сначала удали файл через delete_file.'
-    );
-  }
-  return null;
-}
-
-/**
- * Сообщает, что файл изменился, пока было открыто окно подтверждения.
- *
- * @param {string} relPath - Относительный путь к файлу
- * @param {Function} log - Функция логирования
- * @returns {string} Сообщение об ошибке
- */
-export function changedWhileWaiting(relPath, log) {
-  const msg =
-    `Ошибка: ${relPath} изменился, пока ждали подтверждения, запись отменена. ` +
-    'Прочитай файл заново и повтори правку.';
-  log('error', `✖ ${msg}`);
-  return msg;
 }

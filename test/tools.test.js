@@ -411,8 +411,8 @@ test('list_dir: формат строки с числом элементов', a
 
   const res = await executeTool('list_dir', { path: '.' }, toolCtx);
   assert.ok(res.startsWith('Содержимое папки . (2 элементов):\n'));
-  assert.ok(res.includes('📁 dir_alpha'));
-  assert.ok(res.includes('📄 file_beta.txt'));
+  assert.ok(res.includes('  dir_alpha/'));
+  assert.ok(res.includes('  file_beta.txt'));
 });
 
 test('неизвестный инструмент — Ошибка: Неизвестный инструмент X', async () => {

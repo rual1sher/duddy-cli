@@ -17,6 +17,7 @@ import {
 } from './probe.js';
 import { fetchOpenRouterModels } from './openrouter.js';
 import { fetchOllamaModels, fetchOllamaPs } from './ollama.js';
+import { fetchDuddyModels } from './duddy.js';
 
 /**
  * Кэш каталога моделей в памяти модуля
@@ -126,6 +127,8 @@ async function loadProviderModels(provider, keys) {
         }
       }
     } catch {}
+  } else if (provider === 'duddy') {
+    models = await fetchDuddyModels(key);
   }
 
   if (probe && needsProbe(provider)) {

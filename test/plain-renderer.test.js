@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -66,4 +67,47 @@ test('headerDashCount / headerDashes: по умолчанию используе
       delete process.stdout.columns;
     }
   }
+});
+
+test('createPlainRenderer создаётся без toolCtx: контекст приходит позже через setToolCtx', async () => {
+  const { createPlainRenderer } = await import('../src/render/plainRenderer.js');
+  const renderer = createPlainRenderer({ model: 'test/model' }, { interactive: false });
+  renderer.finish();
+});
+
+test('разовый режим: команда bash выводится целиком, управляющие символы видимы', async (t) => {
+  const { createPlainRenderer } = await import('../src/render/plainRenderer.js');
+  const { commandPreview } = await import('../src/tools/preview.js');
+  const command = [
+    `echo ${'a'.repeat(300)} ХВОСТ-ДЛИННОЙ`,
+    ...Array.from({ length: 25 }, (_, i) => `echo строка-${i}`),
+    'echo \x1b[2K\r\u202e ХВОСТ'
+  ].join('\n');
+
+  const { stdin } = process;
+  const saved = { isTTY: stdin.isTTY, setRawMode: stdin.setRawMode, resume: stdin.resume, pause: stdin.pause };
+  Object.assign(stdin, { isTTY: true, setRawMode: () => {}, resume: () => {}, pause: () => {} });
+  const renderer = createPlainRenderer({ model: 'test/model' }, { interactive: true });
+
+  let output = '';
+  const log = t.mock.method(console, 'log', (line = '') => { output += `${line}\n`; });
+  const write = t.mock.method(process.stdout, 'write', (chunk) => { output += chunk; return true; });
+  let answer;
+  try {
+    answer = renderer.toolCtxExtras.approve({ name: 'bash', relPath: 'echo…', preview: commandPreview(command) });
+    stdin.emit('data', Buffer.from('n'));
+  } finally {
+    log.mock.restore();
+    write.mock.restore();
+    Object.assign(stdin, saved);
+    renderer.finish();
+  }
+
+  assert.strictEqual(await answer, 'no');
+  const shown = stripVTControlCharacters(output);
+  assert.ok(shown.includes(`${'a'.repeat(300)} ХВОСТ-ДЛИННОЙ`), shown);
+  assert.ok(shown.includes('echo строка-24'), shown);
+  assert.ok(shown.includes('echo \\x1b[2K\\x0d\\u202e ХВОСТ'), shown);
+  assert.ok(shown.includes('Выполнить команду?'), shown);
+  assert.ok(!shown.includes('…'), shown);
 });

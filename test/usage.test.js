@@ -203,7 +203,7 @@ test('7. usageLines: активная модель с записью за сег
   const lines = await usageLines(session);
   const text = lines.join('\n');
 
-  assert.ok(text.includes('📊 Лимиты · model-x'), 'Должен быть заголовок активной модели');
+  assert.ok(text.includes('◆ Лимиты · model-x'), 'Должен быть заголовок активной модели');
   assert.ok(
     text.includes('Эта модель через Duddy сегодня: 2 запроса · 250 токенов'),
     'Должна быть строка "Эта модель через Duddy сегодня: 2 запроса · 250 токенов"'
@@ -437,24 +437,11 @@ test('18. runAgentTurn из src/agent.js вызывает events.onRequestDone �
   }
 });
 
-test('19. openRouterLimitLines: подсказка про $10 при исчерпании лимита < 1000 и отсутствие подсказки при лимите 1000', () => {
-  const exhausted = openRouterLimitLines({
+test('19. openRouterLimitLines: исчерпанный лимит — одна строка, без подсказок о покупке кредитов', () => {
+  const lines = openRouterLimitLines({
     free_model_daily_requests: { used: 53, limit: 50, remaining: 0 }
-  }).join('\n');
-  assert.ok(exhausted.includes('50 из 50'), 'Должна быть строка с "50 из 50"');
-  assert.strictEqual(exhausted.includes('53'), false, 'Строка не должна содержать "53"');
-  assert.ok(exhausted.includes('лимит исчерпан'), 'Должно содержать "лимит исчерпан"');
-  assert.ok(
-    exhausted.includes('после покупки $10 кредитов — 1000 запросов в день'),
-    'Должна быть подсказка про $10'
-  );
-
-  const notExhausted = openRouterLimitLines({
-    free_model_daily_requests: { used: 10, limit: 1000, remaining: 990 }
-  }).join('\n');
-  assert.strictEqual(
-    notExhausted.includes('$10'),
-    false,
-    'При limit 1000 подсказки про $10 быть не должно'
-  );
+  });
+  assert.strictEqual(lines.length, 1);
+  assert.ok(lines[0].includes('50 из 50'), 'Должна быть строка с "50 из 50"');
+  assert.ok(lines[0].includes('лимит исчерпан'), 'Должно содержать "лимит исчерпан"');
 });

@@ -1,59 +1,44 @@
 /**
- * @fileoverview Хук сжатия истории диалога (автоматическое перед ходом и по команде /compact)
+ * @fileoverview Сжатие истории диалога: автоматически перед ходом и по команде /compact
  */
 
 import { useCallback } from 'react';
-import {
-  needsCompaction,
-  compactHistory,
-  dropOldHistory
-} from '../../agent/compactHistory.js';
+import { needsCompaction, compactHistory, dropOldHistory } from '../../agent/compactHistory.js';
 import { errorText } from '../../llm/errors.js';
 import { requestsSuffix } from '../../render/toolDisplay.js';
 
 /**
- * Хук управления сжатием истории диалога
- *
  * @param {object} params
- * @param {object} params.session - Текущая сессия Duddy
- * @param {React.MutableRefObject<boolean>} params.busyRef - Флаг занятости агента
- * @param {React.MutableRefObject<AbortController|null>} params.abortControllerRef - Ссылка на контроллер отмены
- * @param {(status: string) => void} params.setStatus - Установка статуса ('idle'|'working')
- * @param {(phase: string) => void} params.setPhase - Установка фазы ('compacting'|'thinking'|и др.)
- * @param {(ms: number|null) => void} params.setStartedAt - Установка времени начала работы
- * @param {(level: string, text: string) => void} params.addNote - Добавление системной заметки
- * @returns {{ maybeCompactBeforeTurn: (signal: AbortSignal) => Promise<void>, compactNow: () => Promise<void> }}
+ * @param {object} params.session - Текущая сессия
+ * @param {React.MutableRefObject<boolean>} params.busyRef - Занят ли агент
+ * @param {(phase: string) => { signal: AbortSignal }} params.startWork - Показать, что работа началась
+ * @param {() => void} params.finishWork - Показать, что работа закончилась
+ * @param {(phase: string) => void} params.setPhase - Сменить фазу индикатора
+ * @param {(level: string, text: string) => void} params.addNote - Добавить заметку в чат
+ * @param {() => void} params.onDone - Вызывается после /compact
+ * @returns {{ compactBeforeTurn: (signal: AbortSignal) => Promise<void>, compactNow: () => Promise<void> }}
  */
-export function useCompaction({
-  session,
-  busyRef,
-  abortControllerRef,
-  setStatus,
-  setPhase,
-  setStartedAt,
-  addNote
-}) {
-  const maybeCompactBeforeTurn = useCallback(async (signal) => {
-    if (!needsCompaction(session)) return;
+export function useCompaction({ session, busyRef, startWork, finishWork, setPhase, addNote, onDone }) {
+  /** Сжимает историю и считает, сколько запросов на это ушло */
+  const compact = useCallback(async (signal) => {
+    let requests = 0;
+    const { compacted } = await compactHistory(session, { signal, onRequest: () => { requests++; } });
+    return { compacted, suffix: requestsSuffix(requests) };
+  }, [session]);
 
-    const lastTokens = session.lastUsage?.total_tokens ?? 0;
-    const contextLength = session.contextLength || 1;
-    const usedPct = Math.round((lastTokens / contextLength) * 100);
+  const compactBeforeTurn = useCallback(async (signal) => {
+    if (!needsCompaction(session)) return;
+    // Считаем до сжатия: оно сбрасывает lastUsage
+    const usedPct = Math.round((session.lastUsage.total_tokens / session.contextLength) * 100);
 
     setPhase('compacting');
-    let count = 0;
     try {
-      const result = await compactHistory(session, {
-        signal,
-        onRequest: () => { count++; }
-      });
-      if (result.compacted) {
-        addNote('info', `Контекст заполнен на ${usedPct}% — старая история сжата в пересказ${requestsSuffix(count)}`);
+      const { compacted, suffix } = await compact(signal);
+      if (compacted) {
+        addNote('info', `Контекст заполнен на ${usedPct}% — старая история сжата в пересказ${suffix}`);
       }
     } catch (err) {
-      if (err.name === 'AbortError' || signal?.aborted) {
-        throw err;
-      }
+      if (err.name === 'AbortError' || signal.aborted) throw err;
       dropOldHistory(session);
       addNote(
         'warn',
@@ -62,7 +47,7 @@ export function useCompaction({
     } finally {
       setPhase('thinking');
     }
-  }, [session, setPhase, addNote]);
+  }, [session, compact, setPhase, addNote]);
 
   const compactNow = useCallback(async () => {
     if (busyRef.current) {
@@ -70,38 +55,20 @@ export function useCompaction({
       return;
     }
 
-    busyRef.current = true;
-    setStatus('working');
-    setPhase('compacting');
-    setStartedAt(Date.now());
-    abortControllerRef.current = new AbortController();
-    const signal = abortControllerRef.current.signal;
-    let count = 0;
-
+    const { signal } = startWork('compacting');
     try {
-      const res = await compactHistory(session, {
-        signal,
-        onRequest: () => { count++; }
-      });
-      if (!res.compacted) {
-        addNote('info', 'Сжимать нечего: в истории не больше 2 ходов');
-      } else {
-        addNote('info', `История сжата в пересказ${requestsSuffix(count)}`);
-      }
+      const { compacted, suffix } = await compact(signal);
+      addNote('info', compacted
+        ? `История сжата в пересказ${suffix}`
+        : 'Сжимать нечего: в истории не больше 2 ходов');
     } catch (err) {
-      if (err.name === 'AbortError' || signal.aborted) {
-        addNote('warn', 'Остановлено');
-      } else {
-        addNote('warn', errorText(err));
-      }
+      const aborted = err.name === 'AbortError' || signal.aborted;
+      addNote('warn', aborted ? 'Остановлено' : errorText(err));
     } finally {
-      setStatus('idle');
-      setPhase('thinking');
-      setStartedAt(null);
-      abortControllerRef.current = null;
-      busyRef.current = false;
+      finishWork();
     }
-  }, [session, busyRef, abortControllerRef, setStatus, setPhase, setStartedAt, addNote]);
+    onDone();
+  }, [busyRef, compact, startWork, finishWork, addNote, onDone]);
 
-  return { maybeCompactBeforeTurn, compactNow };
+  return { compactBeforeTurn, compactNow };
 }

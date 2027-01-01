@@ -1,6 +1,4 @@
-/**
- * @fileoverview Строка состояния (StatusBar) под полем ввода
- */
+/** @fileoverview Строка под полем ввода: слева режим, справа модель и заполнение контекста */
 
 import React from 'react';
 import { Box, Text } from 'ink';
@@ -9,56 +7,46 @@ import { theme } from '../render/theme.js';
 
 const h = React.createElement;
 
+/** « · контекст 12%» после первого ответа, если размер окна модели известен */
+function contextLabel(session) {
+  const used = session.lastUsage?.total_tokens;
+  if (!used || !session.contextLength) return '';
+  return ` · контекст ${Math.min(100, Math.round((used / session.contextLength) * 100))}%`;
+}
+
+/** Провайдер мог подставить другую модель. Во время ответа видно обе */
+function modelLabel(session, status) {
+  const routed = session.lastRoutedModel;
+  const isRouted = status === 'working' && routed && routed !== session.model;
+  return isRouted ? `${session.model} → ${routed}` : session.model;
+}
+
 /**
- * Компонент строки состояния
- *
  * @param {object} props
  * @param {'idle'|'working'} props.status
  * @param {object} props.session
- * @param {number} [props.queuedCount=0]
- * @param {boolean} [props.waitingForUser=false]
- * @param {string} [props.mode='default']
+ * @param {number} [props.queuedCount] - Сколько сообщений ждут в очереди
+ * @param {string} [props.mode] - Режим разрешений
  * @returns {React.ReactElement}
  */
-export function StatusBar({ status, session, queuedCount = 0, waitingForUser = false, mode = 'default' }) {
+export function StatusBar({ status, session, queuedCount = 0, mode = 'default' }) {
   const t = theme();
-
-  if (status === 'working') {
-    const routedModel = session?.lastRoutedModel;
-    const model = session?.model || 'model';
-    const label = routedModel && routedModel !== model ? `${model} → ${routedModel}` : model;
-
-    return h(
-      Box,
-      { paddingX: 1 },
-      h(
-        Text,
-        { wrap: 'truncate-end' },
-        h(Text, { color: t.subtle, dimColor: true }, label),
-        mode !== 'default' && MODE_INFO[mode]?.label
-          ? h(Text, { color: t[MODE_INFO[mode].color] || MODE_INFO[mode].color }, ` · ${MODE_INFO[mode].label}`)
-          : null,
-        queuedCount > 0
-          ? h(Text, { color: t.subtle, dimColor: true }, ` · в очереди: ${queuedCount}`)
-          : null,
-        h(Text, { color: t.subtle, dimColor: true }, ' · Esc — прервать')
-      )
-    );
-  }
-
-  // Idle state
-  const model = session?.model || 'model';
+  const { label, color } = MODE_INFO[mode];
 
   return h(
     Box,
-    { paddingX: 1 },
+    { paddingX: 2, justifyContent: 'space-between', columnGap: 2 },
     h(
       Text,
-      { wrap: 'truncate-end' },
-      h(Text, { bold: true, color: t.accent }, model),
-      mode !== 'default' && MODE_INFO[mode]?.label
-        ? h(Text, { color: t[MODE_INFO[mode].color] || MODE_INFO[mode].color }, ` · ${MODE_INFO[mode].label}`)
-        : null
+      { wrap: 'truncate-end', color: t.subtle },
+      label ? h(Text, { color: t[color] }, label) : '/ — команды',
+      ' · Shift+Tab — режим',
+      queuedCount > 0 ? ` · в очереди: ${queuedCount}` : ''
+    ),
+    h(
+      Text,
+      { wrap: 'truncate-end', color: t.muted },
+      modelLabel(session, status) + contextLabel(session)
     )
   );
 }
