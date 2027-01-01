@@ -40,11 +40,6 @@ export function openRouterLimitLines(keyInfo) {
       `  Бесплатные запросы OpenRouter за день: ${makeProgressBar(pct)}  ` +
         `${shownUsed} из ${limit}${statusTail}${resetTail}`
     );
-    if (remaining <= 0 && limit < 1000) {
-      lines.push(
-        chalk.dim('  ↳ лимит общий для всех :free моделей; после покупки $10 кредитов — 1000 запросов в день')
-      );
-    }
   }
 
   if (keyInfo?.limit) {
