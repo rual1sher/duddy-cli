@@ -143,6 +143,20 @@ export function parseQuotaError(err) {
 }
 
 /**
+ * Перегружен ли сам поставщик модели. Лимит пользователя здесь ни при чём: бесплатную модель делят все.
+ * OpenRouter отвечает так: «429 Provider returned error», имя поставщика лежит в metadata.
+ *
+ * @param {Error & { status?: number }} err
+ * @returns {boolean}
+ */
+export function isProviderOverload(err) {
+  if ((err?.status || err?.statusCode) !== 429) return false;
+  const message = String(err.message || '');
+  if (/free-models-per/i.test(message)) return false;
+  return /provider returned error/i.test(message) || Boolean(err.error?.metadata?.provider_name);
+}
+
+/**
  * Записывает факт успешного запроса к модели и обновляет счётчики за день
  *
  * @param {string} provider - Идентификатор провайдера

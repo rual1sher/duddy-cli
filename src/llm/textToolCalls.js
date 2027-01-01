@@ -1,286 +1,126 @@
 /**
- * @fileoverview Извлечение текстовых вызовов инструментов из ответа модели (Ollama, minicpm, qwen)
+ * @fileoverview Поиск вызовов инструментов в обычном тексте ответа.
+ * Локальные модели часто пишут вызов текстом, каждая в своём формате:
+ * 1. <function name="read_file"><param name="path">a.js</param></function> — minicpm
+ * 2. <function=read_file><parameter=path>a.js</parameter></function> — qwen3-coder
+ * 3. <tool_call>{"name": "read_file", "arguments": {"path": "a.js"}}</tool_call> — hermes, qwen
+ * 4. {"name": "read_file", "arguments": {"path": "a.js"}} — весь ответ, можно в блоке ```json
  */
 
-/**
- * Приведение строкового значения параметра по типу схемы инструмента.
- *
- * @param {*} val
- * @param {string} [propType]
- * @returns {*}
- */
-export function coerceValue(val, propType) {
-  if (propType === 'integer' || propType === 'number') {
-    if (typeof val === 'string' && val.trim() !== '') {
-      const num = Number(val.trim());
-      if (!Number.isNaN(num)) {
-        return num;
-      }
-    }
-    return val;
+// В каждом выражении две группы: имя и содержимое. Во втором формате имя бывает в кавычках и без
+const XML_FORMATS = [
+  {
+    call: /<function\s+name=["']?([^"'>\s]+)["']?\s*>([\s\S]*?)<\/function>/gi,
+    param: /<param\s+name=["']?([^"'>\s]+)["']?\s*>([\s\S]*?)<\/param>/gi,
+    clean: (value) => value
+  },
+  {
+    call: /<function=(?:["']([^"']+)["']|([^>\s]+))>([\s\S]*?)<\/function>/gi,
+    param: /<parameter=(?:["']([^"']+)["']|([^>\s]+))>([\s\S]*?)<\/parameter>/gi,
+    // Значение стоит на отдельной строке, крайние переводы строк к нему не относятся
+    clean: (value) => value.replace(/^\r?\n/, '').replace(/\r?\n$/, '')
   }
-  if (propType === 'boolean') {
-    if (typeof val === 'string') {
-      const lower = val.trim().toLowerCase();
-      if (lower === 'true') return true;
-      if (lower === 'false') return false;
-    }
-    return val;
-  }
-  return val;
-}
+];
+const TAGGED_JSON = /<tool_call>([\s\S]*?)<\/tool_call>/gi;
+const FENCED_JSON = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n?```$/i;
 
 /**
- * Привести значение параметра инструмента по его JSON Schema свойствам.
+ * Находит вызовы инструментов в тексте ответа.
  *
- * @param {object} toolDef
- * @param {string} paramName
- * @param {*} val
- * @returns {*}
- */
-export function coerceParam(toolDef, paramName, val) {
-  const prop = toolDef?.parameters?.properties?.[paramName];
-  if (!prop || !prop.type) return val;
-  return coerceValue(val, prop.type);
-}
-
-/**
- * Извлечь содержимое из секций CDATA, если они присутствуют.
- *
- * @param {string} str
- * @returns {string}
- */
-export function unwrapCdata(str) {
-  if (typeof str !== 'string') return str;
-  const match = str.match(/^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/);
-  if (match) return match[1];
-  if (str.includes('<![CDATA[')) {
-    return str.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
-  }
-  return str;
-}
-
-/**
- * Проверить формат 4: весь текст (или в единственном блоке ```json) является JSON-объектом вызова.
- *
- * @param {string} content
- * @param {Map<string, object>} toolMap
- * @returns {{ calls: Array<object>, rest: string }|null}
- */
-export function tryParseFormat4(content, toolMap) {
-  if (typeof content !== 'string') return null;
-  let text = content.trim();
-  const fenced = text.match(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n?```$/i);
-  if (fenced) {
-    text = fenced[1].trim();
-  }
-  if (!text.startsWith('{') || !text.endsWith('}')) {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(text);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return null;
-    }
-    const name = parsed.name;
-    if (typeof name !== 'string' || !toolMap.has(name)) {
-      return null;
-    }
-    const rawArgs = parsed.arguments !== undefined ? parsed.arguments : parsed.parameters;
-    let argsString;
-    if (typeof rawArgs === 'string') {
-      try {
-        JSON.parse(rawArgs);
-        argsString = rawArgs;
-      } catch {
-        return null;
-      }
-    } else if (typeof rawArgs === 'object' && rawArgs !== null) {
-      argsString = JSON.stringify(rawArgs);
-    } else if (rawArgs === undefined) {
-      argsString = '{}';
-    } else {
-      return null;
-    }
-    return {
-      calls: [{
-        id: '',
-        type: 'function',
-        function: {
-          name,
-          arguments: argsString
-        }
-      }],
-      rest: ''
-    };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Извлечь текстовые вызовы инструментов из ответа модели Ollama.
- * Поддерживает 4 формата:
- * 1. <function name="..."><param name="...">...</param></function> (minicpm)
- * 2. <function=...><parameter=...>...</parameter></function> (qwen3-coder)
- * 3. <tool_call>{"name": "...", "arguments": {...}}</tool_call> (hermes / qwen)
- * 4. Весь ответ — JSON-объект {"name": "...", "arguments": {...}}
- *
- * @param {string} content
- * @param {Array<object>} tools
- * @returns {{ calls: Array<object>, rest: string }}
+ * @param {string} content - Ответ модели
+ * @param {Array<object>} tools - Доступные инструменты, остальные имена пропускаются
+ * @returns {{ calls: Array<object>, rest: string }} rest — текст без вызовов
  */
 export function extractTextToolCalls(content, tools) {
-  try {
-    if (typeof content !== 'string' || !content.trim() || !Array.isArray(tools) || tools.length === 0) {
-      return { calls: [], rest: content || '' };
-    }
+  const toolMap = new Map(tools.map(tool => [tool.function.name, tool.function]));
 
-    const toolMap = new Map();
-    for (const t of tools) {
-      if (t?.function?.name) {
-        toolMap.set(t.function.name, t.function);
-      }
-    }
+  const text = content.trim();
+  const wholeCall = parseJsonCall(text.match(FENCED_JSON)?.[1] ?? text, toolMap);
+  if (wholeCall) return { calls: [wholeCall], rest: '' };
 
-    // Проверяем формат 4: всё содержимое представляет собой один JSON-объект
-    const f4Result = tryParseFormat4(content, toolMap);
-    if (f4Result) {
-      return f4Result;
-    }
+  const found = [
+    ...XML_FORMATS.flatMap(format => findXmlCalls(content, format, toolMap)),
+    ...Array.from(content.matchAll(TAGGED_JSON), match => ({ match, call: parseJsonCall(match[1], toolMap) }))
+  ].filter(({ call }) => call);
+  if (found.length === 0) return { calls: [], rest: content };
 
-    const matches = [];
+  // Форматы искали по отдельности, поэтому восстанавливаем порядок из ответа
+  found.sort((a, b) => a.match.index - b.match.index);
 
-    // Формат 1: <function name="..."><param name="...">...</param></function>
-    const f1Regex = /<function\s+name=["']?([^"'>\s]+)["']?\s*>([\s\S]*?)<\/function>/gi;
-    let m;
-    while ((m = f1Regex.exec(content)) !== null) {
-      const toolName = m[1];
-      const toolDef = toolMap.get(toolName);
-      if (!toolDef) continue;
-
-      const inner = m[2];
-      const args = {};
-      const pRegex = /<param\s+name=["']?([^"'>\s]+)["']?\s*>([\s\S]*?)<\/param>/gi;
-      let pm;
-      while ((pm = pRegex.exec(inner)) !== null) {
-        const pName = pm[1];
-        let pVal = unwrapCdata(pm[2]);
-        args[pName] = coerceParam(toolDef, pName, pVal);
-      }
-      matches.push({
-        start: m.index,
-        end: m.index + m[0].length,
-        call: {
-          id: '',
-          type: 'function',
-          function: {
-            name: toolName,
-            arguments: JSON.stringify(args)
-          }
-        }
-      });
-    }
-
-    // Формат 2: <function=...><parameter=...>...</parameter></function>
-    const f2Regex = /<function=(?:["']([^"']+)["']|([^>\s]+))>([\s\S]*?)<\/function>/gi;
-    while ((m = f2Regex.exec(content)) !== null) {
-      const toolName = m[1] || m[2];
-      const toolDef = toolMap.get(toolName);
-      if (!toolDef) continue;
-
-      const inner = m[3];
-      const args = {};
-      const pRegex = /<parameter=(?:["']([^"']+)["']|([^>\s]+))>([\s\S]*?)<\/parameter>/gi;
-      let pm;
-      while ((pm = pRegex.exec(inner)) !== null) {
-        const pName = pm[1] || pm[2];
-        let pVal = pm[3].replace(/^\r?\n/, '').replace(/\r?\n$/, '');
-        pVal = unwrapCdata(pVal);
-        args[pName] = coerceParam(toolDef, pName, pVal);
-      }
-      matches.push({
-        start: m.index,
-        end: m.index + m[0].length,
-        call: {
-          id: '',
-          type: 'function',
-          function: {
-            name: toolName,
-            arguments: JSON.stringify(args)
-          }
-        }
-      });
-    }
-
-    // Формат 3: <tool_call>{"name": "...", "arguments": {...}}</tool_call>
-    const f3Regex = /<tool_call>([\s\S]*?)<\/tool_call>/gi;
-    while ((m = f3Regex.exec(content)) !== null) {
-      const inner = m[1].trim();
-      let parsed;
-      try {
-        parsed = JSON.parse(inner);
-      } catch {
-        continue;
-      }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-      const toolName = parsed.name;
-      if (typeof toolName !== 'string' || !toolMap.has(toolName)) continue;
-
-      const rawArgs = parsed.arguments !== undefined ? parsed.arguments : parsed.parameters;
-      let argsString;
-      if (typeof rawArgs === 'string') {
-        try {
-          JSON.parse(rawArgs);
-          argsString = rawArgs;
-        } catch {
-          continue;
-        }
-      } else if (typeof rawArgs === 'object' && rawArgs !== null) {
-        argsString = JSON.stringify(rawArgs);
-      } else if (rawArgs === undefined) {
-        argsString = '{}';
-      } else {
-        continue;
-      }
-
-      matches.push({
-        start: m.index,
-        end: m.index + m[0].length,
-        call: {
-          id: '',
-          type: 'function',
-          function: {
-            name: toolName,
-            arguments: argsString
-          }
-        }
-      });
-    }
-
-    if (matches.length === 0) {
-      return { calls: [], rest: content };
-    }
-
-    matches.sort((a, b) => a.start - b.start);
-
-    let rest = '';
-    let lastIdx = 0;
-    const filteredMatches = [];
-    for (const match of matches) {
-      if (match.start < lastIdx) continue;
-      rest += content.slice(lastIdx, match.start);
-      lastIdx = match.end;
-      filteredMatches.push(match);
-    }
-    rest += content.slice(lastIdx);
-    rest = rest.trim();
-
-    return {
-      calls: filteredMatches.map(m => m.call),
-      rest
-    };
-  } catch {
-    return { calls: [], rest: content };
+  const calls = [];
+  let rest = '';
+  let position = 0;
+  for (const { match, call } of found) {
+    // Вызов внутри другого вызова — это часть его аргументов
+    if (match.index < position) continue;
+    calls.push(call);
+    rest += content.slice(position, match.index);
+    position = match.index + match[0].length;
   }
+  return { calls, rest: (rest + content.slice(position)).trim() };
+}
+
+function findXmlCalls(content, format, toolMap) {
+  return Array.from(content.matchAll(format.call), (match) => {
+    const [name, body] = matchedGroups(match);
+    const tool = toolMap.get(name);
+    if (!tool) return { match, call: null };
+
+    const args = {};
+    for (const paramMatch of body.matchAll(format.param)) {
+      const [key, value] = matchedGroups(paramMatch);
+      const type = tool.parameters?.properties?.[key]?.type;
+      args[key] = convertValue(unwrapCdata(format.clean(value)), type);
+    }
+    return { match, call: makeCall(name, JSON.stringify(args)) };
+  });
+}
+
+/** Группы, которые совпали: из двух вариантов имени остаётся один */
+function matchedGroups(match) {
+  return match.slice(1).filter(group => group !== undefined);
+}
+
+/** Разбирает {"name": ..., "arguments": ...}. null — это не вызов известного инструмента */
+function parseJsonCall(text, toolMap) {
+  const parsed = parseJson(text);
+  if (!toolMap.has(parsed?.name)) return null;
+
+  const args = parsed.arguments !== undefined ? parsed.arguments : parsed.parameters;
+  if (args === undefined) return makeCall(parsed.name, '{}');
+  // Аргументы бывают объектом или строкой, внутри которой тоже JSON
+  if (typeof args === 'string') return parseJson(args) === undefined ? null : makeCall(parsed.name, args);
+  if (typeof args === 'object' && args !== null) return makeCall(parsed.name, JSON.stringify(args));
+  return null;
+}
+
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Вызов в том же виде, в каком его прислал бы OpenAI. Пустой id заполнит runToolCalls */
+function makeCall(name, args) {
+  return { id: '', type: 'function', function: { name, arguments: args } };
+}
+
+function unwrapCdata(value) {
+  const whole = value.match(/^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/);
+  return whole ? whole[1] : value.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
+}
+
+/** В XML всё — текст, а инструменту может быть нужно число или true/false */
+function convertValue(value, type) {
+  const text = value.trim();
+  if (type === 'integer' || type === 'number') {
+    return text === '' || Number.isNaN(Number(text)) ? value : Number(text);
+  }
+  if (type === 'boolean') {
+    if (/^true$/i.test(text)) return true;
+    if (/^false$/i.test(text)) return false;
+  }
+  return value;
 }

@@ -8,6 +8,8 @@ test('detectProviderForModel определяет провайдера по ид
   assert.strictEqual(detectProviderForModel('gemini-3.5-flash'), 'openrouter');
   assert.strictEqual(detectProviderForModel('openrouter/free'), 'openrouter');
   assert.strictEqual(detectProviderForModel('ollama/llama3'), 'ollama');
+  // Без DUDDY_BASE_URL провайдер Duddy выключен
+  assert.strictEqual(detectProviderForModel('duddy/test'), 'openrouter');
 });
 
 test('getProviderKey для openrouter возвращает ключ из конфига или env', () => {

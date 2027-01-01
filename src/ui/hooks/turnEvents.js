@@ -1,5 +1,5 @@
 /**
- * @fileoverview Обработчики событий хода агента и формирование завершающей записи
+ * @fileoverview Обработчики событий хода: переводят события ядра агента в изменения на экране
  */
 
 import { formatDuration } from '../../render/formatter.js';
@@ -7,122 +7,96 @@ import { describeToolStart, requestsSuffix } from '../../render/toolDisplay.js';
 import { recordRequest } from '../../models/limits.js';
 
 /**
- * Формирует запись о завершении агентного хода с длительностью, счётчиком запросов и изменениями
+ * Итоговая запись хода: длительность, число запросов и изменённые файлы.
  *
- * @param {number} turnElapsed - Длительность хода в мс
- * @param {Map<string, string>} changesMap - Карта изменений файлов
- * @param {number} [requestCount] - Число HTTP-запросов к модели за ход
+ * @param {number} elapsedMs - Длительность хода
+ * @param {Map<string, string>} changes - Файл → 'created' | 'modified' | 'deleted'
+ * @param {number} [requestCount] - Число запросов к модели
  * @returns {object}
  */
-export function buildDoneItem(turnElapsed, changesMap, requestCount) {
-  const created = [];
-  const modified = [];
-  const deleted = [];
-  for (const [p, ch] of changesMap.entries()) {
-    if (ch === 'created') created.push(p);
-    else if (ch === 'modified') modified.push(p);
-    else if (ch === 'deleted') deleted.push(p);
-  }
-  const changes = { created, modified, deleted };
-
+export function buildDoneItem(elapsedMs, changes, requestCount) {
+  const filesWith = (kind) => [...changes.keys()].filter(file => changes.get(file) === kind);
   return {
     type: 'done',
-    text: `✔ ${formatDuration(turnElapsed)}${requestsSuffix(requestCount)}`,
-    changes
+    text: `✔ ${formatDuration(elapsedMs)}${requestsSuffix(requestCount)}`,
+    changes: {
+      created: filesWith('created'),
+      modified: filesWith('modified'),
+      deleted: filesWith('deleted')
+    }
   };
 }
 
 /**
- * Создает объект обработчиков событий для runAgentTurn
+ * Создаёт обработчики событий для runAgentTurn.
  *
- * @param {object} params
- * @returns {object} Обработчики событий хода
+ * @param {object} params - Сессия и функции экрана из useAgentTurn
+ * @returns {object}
  */
 export function createTurnEvents({
-  queueRef,
-  setQueued,
+  session,
+  takeQueued,
   commitLiveText,
+  queueLiveText,
+  resetLiveText,
   setTranscript,
   setPhase,
-  session,
-  modelLabelRef,
-  queueLiveText,
+  addNote,
   liveToolsRef,
   setLiveTools,
   changesRef
 }) {
+  const updateLiveTools = (tools) => {
+    liveToolsRef.current = tools;
+    setLiveTools(tools);
+  };
+
+  const rememberChange = (file, change) => {
+    // Созданный в этом ходе файл остаётся «созданным», даже если его потом правили
+    const createdNow = changesRef.current.get(file) === 'created' && change === 'modified';
+    if (!createdNow) changesRef.current.set(file, change);
+  };
+
   return {
-    takeQueued: () => {
-      const taken = queueRef.current;
-      queueRef.current = [];
-      setQueued([]);
-      return taken;
-    },
+    takeQueued,
+    onPhase: setPhase,
+    onText: queueLiveText,
+    onTextReset: resetLiveText,
+    onStepEnd: commitLiveText,
+    onWarning: (text) => addNote('warn', text),
+
     onQueuedInjected: (texts) => {
       commitLiveText();
-      setTranscript(prev => [
-        ...prev,
-        ...texts.map(text => ({ type: 'user', text }))
-      ]);
+      setTranscript(prev => [...prev, ...texts.map(text => ({ type: 'user', text }))]);
     },
-    onPhase: (p) => {
-      setPhase(p);
-    },
-    onModel: (id) => {
-      if (id && id !== session.model) {
-        modelLabelRef.current = `${session.model} → ${id}`;
-      }
-    },
-    onText: (delta) => {
-      queueLiveText(delta);
-    },
-    onStepEnd: async () => {
-      commitLiveText();
-    },
+
     onToolStart: ({ id, name, args }) => {
       const display = describeToolStart(name, args);
       const target = display?.target ?? args?.path ?? '';
-      const next = [...liveToolsRef.current, { id, name, target, display, logs: [] }];
-      liveToolsRef.current = next;
-      setLiveTools(next);
+      updateLiveTools([...liveToolsRef.current, { id, name, target, display, logs: [] }]);
     },
+
+    // Инструмент закончил: убираем его из живой области и добавляем в историю
     onToolResult: ({ id, name, ok, summary, display }) => {
-      const prev = liveToolsRef.current;
-      const item = prev.find(t => t.id === id) || { id, name, target: '', logs: [] };
-      const target = display?.target ?? item.target ?? '';
-      const title = display?.title;
-      const toolSummary = display ? display.summary : summary;
-      const diff = display?.diff || [];
+      const started = liveToolsRef.current.find(tool => tool.id === id);
+      const target = display?.target ?? started?.target ?? '';
       const change = display?.change || null;
+      if (change && target) rememberChange(target, change);
 
-      if (change && target) {
-        const prevChange = changesRef.current.get(target);
-        if (prevChange === 'created' && change === 'modified') {
-          // оставить 'created'
-        } else {
-          changesRef.current.set(target, change);
-        }
-      }
-
-      const toolResultItem = {
+      updateLiveTools(liveToolsRef.current.filter(tool => tool.id !== id));
+      setTranscript(prev => [...prev, {
         type: 'tool',
-        name: item.name || name,
-        title,
+        name: started?.name || name,
+        title: display?.title,
         target,
         ok,
-        summary: toolSummary,
-        diff,
+        summary: display ? display.summary : summary,
+        diff: display?.diff || [],
         change,
-        logs: item.logs || []
-      };
-      const next = prev.filter(t => t.id !== id);
-      liveToolsRef.current = next;
-      setLiveTools(next);
-      setTranscript(tPrev => [...tPrev, toolResultItem]);
+        logs: started?.logs || []
+      }]);
     },
-    onWarning: (msg) => {
-      setTranscript(prev => [...prev, { type: 'note', level: 'warn', text: msg }]);
-    },
+
     onRequestDone: ({ usage, rateLimits }) => {
       recordRequest(session.provider, session.model, usage, rateLimits);
     }

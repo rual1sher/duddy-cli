@@ -1,54 +1,33 @@
-/**
- * @fileoverview Отрисовка модальных оверлеев TUI (Picker, SecretInput, Approval, BrowserLogin, loading)
- */
+/** @fileoverview Окно поверх чата: какой компонент рисует какой overlay.kind */
 
 import React from 'react';
 import { Box, Text } from 'ink';
+import { theme } from '../render/theme.js';
+import { Approval } from './Approval.js';
+import { Dialog } from './Dialog.js';
 import { Picker } from './Picker.js';
 import { SecretInput } from './SecretInput.js';
-import { Approval } from './Approval.js';
-import { BrowserLogin } from './BrowserLogin.js';
-import { theme } from '../render/theme.js';
+import { Spinner } from './WorkingIndicator.js';
 
 const h = React.createElement;
 
+function Loading({ text }) {
+  return h(Dialog, null, h(Box, null, h(Spinner), h(Text, { color: theme().text }, text)));
+}
+
+const OVERLAYS = {
+  picker: Picker,
+  secret: SecretInput,
+  approval: Approval,
+  loading: Loading
+};
+
 /**
- * Выбирает и отображает компонент оверлея по overlay.kind
- *
  * @param {object} props
- * @param {object|null} props.overlay - Описание активного оверлея
+ * @param {object|null} props.overlay - kind и параметры компонента
  * @returns {React.ReactElement|null}
  */
 export function Overlay({ overlay }) {
-  const t = theme();
   if (!overlay) return null;
-
-  if (overlay.kind === 'picker') {
-    return h(Picker, overlay);
-  }
-  if (overlay.kind === 'secret') {
-    return h(SecretInput, overlay);
-  }
-  if (overlay.kind === 'approval') {
-    return h(Approval, overlay);
-  }
-  if (overlay.kind === 'browser') {
-    return h(BrowserLogin, overlay);
-  }
-  if (overlay.kind === 'loading') {
-    return h(
-      Box,
-      {
-        borderStyle: 'round',
-        borderColor: t.border,
-        paddingX: 1,
-        flexDirection: 'row',
-        width: '100%'
-      },
-      h(Text, { color: t.accent }, '⠋ '),
-      h(Text, { color: t.text }, overlay.text)
-    );
-  }
-
-  return null;
+  return h(Box, { marginTop: 1 }, h(OVERLAYS[overlay.kind], overlay));
 }

@@ -20,39 +20,39 @@ cat << "EOF"
                          /____/    
 EOF
 echo -e "${NC}"
-echo -e "${BOLD}🚀 Duddy Installer${NC}\n"
+echo -e "${BOLD}◆ Duddy Installer${NC}\n"
 
 # 1. Check prerequisites
 if ! command -v node >/dev/null 2>&1; then
-    echo -e "${RED}❌ Ошибка: Node.js не установлен.${NC}"
+    echo -e "${RED}✖ Ошибка: Node.js не установлен.${NC}"
     echo -e "Установи Node.js (v22+) и повтори установку: https://nodejs.org/"
     exit 1
 fi
 
 NODE_MAJOR=$(node -v | cut -d'.' -f1 | sed 's/v//')
 if [ "$NODE_MAJOR" -lt 22 ]; then
-    echo -e "${RED}❌ Ошибка: требуется Node.js 22+ (текущая: $(node -v))${NC}"
+    echo -e "${RED}✖ Ошибка: требуется Node.js 22+ (текущая: $(node -v))${NC}"
     echo -e "Обнови Node.js и повтори установку: https://nodejs.org/"
     exit 1
 fi
 
 if ! command -v npm >/dev/null 2>&1; then
-    echo -e "${RED}❌ Ошибка: npm не установлен.${NC}"
+    echo -e "${RED}✖ Ошибка: npm не установлен.${NC}"
     exit 1
 fi
 
 if ! command -v curl >/dev/null 2>&1; then
-    echo -e "${RED}❌ Ошибка: curl не установлен.${NC}"
+    echo -e "${RED}✖ Ошибка: curl не установлен.${NC}"
     exit 1
 fi
 
 if ! command -v tar >/dev/null 2>&1; then
-    echo -e "${RED}❌ Ошибка: tar не установлен.${NC}"
+    echo -e "${RED}✖ Ошибка: tar не установлен.${NC}"
     exit 1
 fi
 
 if ! command -v rg >/dev/null 2>&1; then
-    echo -e "${YELLOW}⚠️  Предупреждение: ripgrep (rg) не установлен.${NC}"
+    echo -e "${YELLOW}⚠ Предупреждение: ripgrep (rg) не установлен.${NC}"
     echo -e "Без ripgrep не работает поиск по проекту. Установка: https://github.com/BurntSushi/ripgrep#installation"
 fi
 
@@ -65,20 +65,20 @@ mkdir -p "$BIN_DIR"
 # 3. Check if we are running inside the cloned repo
 CURRENT_DIR="$(pwd)"
 if [ -f "$CURRENT_DIR/bin/duddy.js" ] && [ -f "$CURRENT_DIR/package.json" ]; then
-    echo -e "📦 Установка из локальной папки: ${GREEN}$CURRENT_DIR${NC}"
+    echo -e "→ Установка из локальной папки: ${GREEN}$CURRENT_DIR${NC}"
     TARGET_DIR="$CURRENT_DIR"
-    echo -e "⏳ Установка зависимостей..."
+    echo -e "→ Установка зависимостей..."
     cd "$TARGET_DIR"
     npm install --silent --omit=dev 2>/dev/null || npm install --silent
     chmod +x "$TARGET_DIR/bin/duddy.js"
     ln -sf "$TARGET_DIR/bin/duddy.js" "$BIN_DIR/duddy"
-    echo -e "🔗 Создан симлинк: ${GREEN}$BIN_DIR/duddy${NC}"
+    echo -e "✔ Создан симлинк: ${GREEN}$BIN_DIR/duddy${NC}"
 else
     # Remote / Curl mode (установка версиями без git clone)
-    echo -e "📦 Загрузка Duddy в: ${GREEN}$INSTALL_DIR${NC}"
+    echo -e "→ Загрузка Duddy в: ${GREEN}$INSTALL_DIR${NC}"
 
     if [ -d "$INSTALL_DIR/.git" ]; then
-        echo -e "🔄 Обнаружена старая git-установка. Удаление старой папки $INSTALL_DIR..."
+        echo -e "→ Обнаружена старая git-установка. Удаление старой папки $INSTALL_DIR..."
         rm -rf "$INSTALL_DIR"
     fi
     mkdir -p "$VERSIONS_DIR"
@@ -104,18 +104,18 @@ else
     mkdir -p "$TMP_DIR/src"
 
     if [ "$IS_MASTER_FALLBACK" = true ]; then
-        echo -e "⬇️  Скачивание ветки master..."
+        echo -e "→ Скачивание ветки master..."
         curl -fsSL "https://github.com/rual1sher/duddy-cli/archive/refs/heads/master.tar.gz" -o "$TMP_DIR/source.tar.gz"
         tar -xzf "$TMP_DIR/source.tar.gz" --strip-components=1 -C "$TMP_DIR/src"
         VER=$(grep -m1 '"version":' "$TMP_DIR/src/package.json" | sed -E 's/.*"version": *"([^"]+)".*/\1/' || true)
     else
-        echo -e "⬇️  Скачивание релиза v${VER}..."
+        echo -e "→ Скачивание релиза v${VER}..."
         curl -fsSL "https://github.com/rual1sher/duddy-cli/archive/refs/tags/v${VER}.tar.gz" -o "$TMP_DIR/source.tar.gz"
         tar -xzf "$TMP_DIR/source.tar.gz" --strip-components=1 -C "$TMP_DIR/src"
     fi
 
     if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        echo -e "${RED}❌ Некорректный формат версии: '$VER' (ожидается X.Y.Z)${NC}"
+        echo -e "${RED}✖ Некорректный формат версии: '$VER' (ожидается X.Y.Z)${NC}"
         exit 1
     fi
 
@@ -124,7 +124,7 @@ else
     rm -rf "$TMP_VER_DIR"
     mv "$TMP_DIR/src" "$TMP_VER_DIR"
 
-    echo -e "⏳ Установка зависимостей..."
+    echo -e "→ Установка зависимостей..."
     cd "$TMP_VER_DIR"
     npm install --silent --omit=dev 2>/dev/null || npm install --silent
 
@@ -139,7 +139,7 @@ else
 
     chmod +x "$DEST_VER_DIR/bin/duddy.js"
     ln -sf "$INSTALL_DIR/current/bin/duddy.js" "$BIN_DIR/duddy"
-    echo -e "🔗 Создан симлинк: ${GREEN}$BIN_DIR/duddy${NC}"
+    echo -e "✔ Создан симлинк: ${GREEN}$BIN_DIR/duddy${NC}"
 
     # Оставить ровно $VER и $PREV (если PREV не пустой и не равен VER), остальные папки (кроме *.tmp) удалить
     for dir in "$VERSIONS_DIR"/*; do
@@ -163,11 +163,11 @@ case ":$PATH:" in
 esac
 
 echo ""
-echo -e "${GREEN}${BOLD}🎉 Duddy успешно установлен!${NC}"
+echo -e "${GREEN}${BOLD}✔ Duddy успешно установлен!${NC}"
 echo ""
 
 if [ "$PATH_OK" = false ]; then
-    echo -e "${YELLOW}⚠️  Внимание: Папка $BIN_DIR пока не в твоем PATH.${NC}"
+    echo -e "${YELLOW}⚠ Внимание: Папка $BIN_DIR пока не в твоем PATH.${NC}"
     echo -e "Добавь её, выполнив:"
     echo -e "  ${BOLD}echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && source ~/.bashrc${NC}"
     echo -e "(или в ~/.zshrc, если используешь Zsh)"

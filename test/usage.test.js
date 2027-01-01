@@ -203,7 +203,7 @@ test('7. usageLines: активная модель с записью за сег
   const lines = await usageLines(session);
   const text = lines.join('\n');
 
-  assert.ok(text.includes('📊 Лимиты · model-x'), 'Должен быть заголовок активной модели');
+  assert.ok(text.includes('◆ Лимиты · model-x'), 'Должен быть заголовок активной модели');
   assert.ok(
     text.includes('Эта модель через Duddy сегодня: 2 запроса · 250 токенов'),
     'Должна быть строка "Эта модель через Duddy сегодня: 2 запроса · 250 токенов"'

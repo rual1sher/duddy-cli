@@ -1,6 +1,4 @@
-/**
- * @fileoverview Индикатор активной работы ИИ и вспомогательные функции анимации
- */
+/** @fileoverview Индикатор работы: «✻ Думает… (5.0s · Esc — прервать)» */
 
 import React from 'react';
 import { Box, Text } from 'ink';
@@ -10,64 +8,63 @@ import { useTicker } from './hooks/useTicker.js';
 
 const h = React.createElement;
 
-export const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+// Звезда раскрывается и сворачивается обратно
+const SPINNER_FRAMES = ['·', '✢', '✶', '✻', '✽', '✻', '✶', '✢'];
+const FRAME_MS = 120;
+
+const PHASE_LABELS = {
+  compacting: 'Сжимает контекст',
+  reasoning: 'Рассуждает',
+  tools: 'Выполняет инструменты',
+  ratelimit: 'Ждёт минутный лимит OpenRouter',
+  overloaded: 'Поставщик перегружен, скоро повторю'
+};
+
+/** Анимированный значок ожидания */
+export function Spinner() {
+  const { tick } = useTicker(true, FRAME_MS);
+  return h(Text, { color: theme().brandText }, `${SPINNER_FRAMES[tick % SPINNER_FRAMES.length]} `);
+}
 
 /**
- * Возвращает метку текущей фазы работы ИИ
- *
- * @param {string} [phase] - Текущая фаза ('reasoning', 'tools' и др.)
- * @param {boolean} [waitingForUser=false] - Флаг ожидания подтверждения пользователя
+ * @param {string} [phase]
+ * @param {boolean} [waitingForUser]
  * @returns {string}
  */
 export function phaseLabel(phase, waitingForUser = false) {
   if (waitingForUser) return 'Ждёт подтверждения';
-  if (phase === 'compacting') return 'Сжимает контекст';
-  if (phase === 'reasoning') return 'Рассуждает';
-  if (phase === 'tools') return 'Выполняет инструменты';
-  if (phase === 'ratelimit') return 'Ждёт минутный лимит OpenRouter';
-  return 'Думает';
+  return PHASE_LABELS[phase] || 'Думает';
 }
 
 /**
- * Индикатор работы ИИ в области диалога
- *
  * @param {object} props
  * @param {'idle'|'working'} props.status
  * @param {string} [props.phase]
  * @param {number|null} [props.startedAt]
- * @param {boolean} [props.waitingForUser=false]
- * @param {() => number} [props.getPausedMs]
+ * @param {boolean} [props.waitingForUser]
+ * @param {() => number} [props.getPausedMs] - Сколько времени ушло на ожидание пользователя
  * @returns {React.ReactElement|null}
  */
-export function WorkingIndicator({
-  status,
-  phase,
-  startedAt,
-  waitingForUser = false,
-  getPausedMs = () => 0
-}) {
+export function WorkingIndicator({ status, phase, startedAt, waitingForUser = false, getPausedMs = () => 0 }) {
   const t = theme();
-  const { tick, now } = useTicker(status === 'working');
+  // Пока открыт диалог, тикер стоит: ничего не анимируется и не перерисовывается
+  useTicker(status === 'working' && !waitingForUser);
+  if (status !== 'working') return null;
 
-  if (status !== 'working') {
-    return null;
-  }
-
-  const spinnerChar = SPINNER_FRAMES[tick % SPINNER_FRAMES.length];
-  const pausedMs = typeof getPausedMs === 'function' ? getPausedMs() : 0;
-  const elapsed = startedAt ? Math.max(0, now - startedAt - pausedMs) : 0;
-  const label = phaseLabel(phase, waitingForUser);
-  const mainText = waitingForUser
-    ? `${spinnerChar} ${label}…`
-    : `${spinnerChar} ${label}… ${formatDuration(elapsed)}`;
-
+  const elapsed = startedAt ? Math.max(0, Date.now() - startedAt - getPausedMs()) : 0;
   return h(
     Box,
     { marginTop: 1 },
+    h(Box, { flexShrink: 0 }, waitingForUser ? h(Text, { color: t.brandText }, '✻ ') : h(Spinner)),
     h(
-      Text,
-      { wrap: 'truncate-end' },
-      h(Text, { color: t.accent }, mainText)
+      Box,
+      // Время с подсказкой не режется: в узком окне целиком переходит на следующую строку
+      { flexWrap: 'wrap', columnGap: 1, flexShrink: 1 },
+      h(Text, { color: t.brandText }, `${phaseLabel(phase, waitingForUser)}…`),
+      // Пока открыт диалог, время не идёт, а Esc относится к диалогу
+      waitingForUser
+        ? null
+        : h(Text, { color: t.subtle }, `(${formatDuration(elapsed)} · Esc — прервать)`)
     )
   );
 }

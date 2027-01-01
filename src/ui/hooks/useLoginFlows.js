@@ -1,59 +1,61 @@
-/**
- * @fileoverview Сценарии авторизации в провайдерах нейросетей (OpenRouter, локальная Ollama)
- */
+/** @fileoverview Вход в OpenRouter и Duddy Provider по ключу и подключение локальной Ollama */
 
 import { useCallback } from 'react';
-import { connectOllama, saveOpenRouterKey } from '../../session/session-actions.js';
-import { startBrowserLogin } from '../../session/auth.js';
+import { connectDuddy, connectOllama, saveOpenRouterKey } from '../../session/session-actions.js';
+import { PROVIDERS } from '../../llm/providers.js';
 import { warmupLocalModel } from '../../llm/warmup.js';
-import { getProvider } from '../../llm/providers.js';
 
 /**
- * Хук со сценариями авторизации пользователя в провайдерах
+ * Подключает Ollama. Если она не запущена, сессия остаётся прежней.
+ *
+ * @param {object} session
+ * @param {Function} addNote
+ * @param {string} [mode] - Режим разрешений
+ * @returns {Promise<boolean>}
+ */
+export async function loginOllama(session, addNote, mode) {
+  const { ok, message } = await connectOllama(session);
+  addNote(ok ? 'success' : 'warn', message);
+  if (ok) warmupLocalModel(session, { mode });
+  return ok;
+}
+
+/**
+ * Во всех сценариях onSuccess вызывается после удачного входа.
  *
  * @param {object} params
- * @param {object} params.session - Текущая сессия
- * @param {Function} params.setOverlay - Сеттер активного оверлея
- * @param {Function} params.addNote - Добавление системной заметки в транскрипт
- * @returns {object}
+ * @param {object} params.session
+ * @param {Function} params.setOverlay
+ * @param {Function} params.addNote
+ * @returns {{ startOpenRouterLogin: Function, startDuddyLogin: Function, openLoginPicker: Function }}
  */
 export function useLoginFlows({ session, setOverlay, addNote }) {
-  const startOpenRouterBrowserLogin = useCallback((onSuccess) => {
-    const { url, result, cancel } = startBrowserLogin();
-    setOverlay({
-      kind: 'browser',
-      url,
-      cancel: () => {
-        cancel();
-        setOverlay(null);
-        addNote('info', 'Вход отменён');
-      }
-    });
-    result.then(async (key) => {
-      setOverlay(null);
-      if (key) {
-        const msg = saveOpenRouterKey(session, key);
-        addNote('success', msg);
-        if (typeof onSuccess === 'function') {
-          await onSuccess();
-        }
-      } else {
-        addNote('info', 'Вход отменён');
-      }
-    });
-  }, [session, setOverlay, addNote]);
+  const saveKey = useCallback(async (key, onSuccess) => {
+    addNote('success', saveOpenRouterKey(session, key));
+    await onSuccess?.();
+  }, [session, addNote]);
 
-  const startOpenRouterManualLogin = useCallback((onSuccess) => {
+  const startOpenRouterLogin = useCallback((onSuccess) => {
     setOverlay({
       kind: 'secret',
-      title: 'API-ключ OpenRouter (sk-or-...)',
+      title: 'API-ключ OpenRouter (sk-or-..., создать: openrouter.ai/keys)',
+      onSubmit: (key) => {
+        setOverlay(null);
+        saveKey(key, onSuccess);
+      },
+      onCancel: () => setOverlay(null)
+    });
+  }, [setOverlay, saveKey]);
+
+  const startDuddyLogin = useCallback((onSuccess) => {
+    setOverlay({
+      kind: 'secret',
+      title: 'Ключ Duddy (sk-...)',
       onSubmit: async (key) => {
         setOverlay(null);
-        const msg = saveOpenRouterKey(session, key);
-        addNote('success', msg);
-        if (typeof onSuccess === 'function') {
-          await onSuccess();
-        }
+        const { ok, message } = await connectDuddy(session, key);
+        addNote(ok ? 'success' : 'warn', message);
+        if (ok) await onSuccess?.();
       },
       onCancel: () => setOverlay(null)
     });
@@ -63,38 +65,20 @@ export function useLoginFlows({ session, setOverlay, addNote }) {
     setOverlay({
       kind: 'picker',
       title: 'Авторизация в провайдерах',
-      searchable: false,
       items: [
         { label: 'Локальная Ollama (без API-ключа)', hint: 'localhost:11434', value: 'ollama' },
-        { label: 'OpenRouter — войти через браузер', hint: 'OAuth', value: 'openrouter_browser' },
-        { label: 'OpenRouter — вставить ключ', hint: 'sk-or-...', value: 'openrouter_manual' }
+        { label: 'OpenRouter — вставить ключ', hint: 'openrouter.ai/keys', value: 'openrouter' },
+        ...(PROVIDERS.duddy ? [{ label: 'Duddy — вставить ключ', hint: 'sk-...', value: 'duddy' }] : [])
       ],
       onSelect: async (choice) => {
         setOverlay(null);
-        if (choice === 'ollama') {
-          const res = await connectOllama(session);
-          addNote(res.ok ? 'success' : 'warn', res.message);
-          if (res.ok && getProvider(session.provider)?.local) {
-            warmupLocalModel(session);
-          }
-          if (res.ok && typeof onSuccess === 'function') {
-            await onSuccess();
-          }
-          return;
-        }
-        if (choice === 'openrouter_browser') {
-          startOpenRouterBrowserLogin(onSuccess);
-        } else if (choice === 'openrouter_manual') {
-          startOpenRouterManualLogin(onSuccess);
-        }
+        if (choice === 'openrouter') startOpenRouterLogin(onSuccess);
+        else if (choice === 'duddy') startDuddyLogin(onSuccess);
+        else if (await loginOllama(session, addNote)) await onSuccess?.();
       },
       onCancel: () => setOverlay(null)
     });
-  }, [session, setOverlay, addNote, startOpenRouterBrowserLogin, startOpenRouterManualLogin]);
+  }, [session, setOverlay, addNote, startOpenRouterLogin, startDuddyLogin]);
 
-  return {
-    startOpenRouterBrowserLogin,
-    startOpenRouterManualLogin,
-    openLoginPicker
-  };
+  return { startOpenRouterLogin, startDuddyLogin, openLoginPicker };
 }

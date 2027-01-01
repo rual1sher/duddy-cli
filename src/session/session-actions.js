@@ -4,7 +4,8 @@
 
 import { loadConfig, saveConfig } from './config.js';
 import { getProvider, getProviderKey, detectProviderForModel } from '../llm/providers.js';
-import { findModel } from '../models/catalog.js';
+import { clearCatalogCache, findModel } from '../models/catalog.js';
+import { fetchDuddyModels } from '../models/duddy.js';
 import { checkOllamaServer } from '../models/ollama.js';
 import { getUnavailableReason, UNAVAILABLE_REASONS } from '../models/status.js';
 import { fetchKeyInfo, getModelContextLength } from '../llm/modelInfo.js';
@@ -56,6 +57,8 @@ export async function selectModel(session, modelId, providerId) {
     };
   }
 
+  // Баланс прежнего провайдера к новому не относится
+  if (session.provider !== provider.id) session.keyInfo = null;
   session.provider = provider.id;
   session.apiKey = key || (provider.local ? 'ollama' : '');
   session.model = cleanId;
@@ -74,7 +77,7 @@ export async function selectModel(session, modelId, providerId) {
     session.contextLength = cached.contextLength;
   } else {
     try {
-      session.contextLength = await getModelContextLength(cleanId, provider.id, session.apiKey);
+      session.contextLength = await getModelContextLength(cleanId, provider.id, key);
     } catch {}
   }
 
@@ -120,6 +123,32 @@ export function saveOpenRouterKey(session, key) {
     }).catch(() => {});
   }
   return 'Ключ OpenRouter успешно сохранен в ~/.config/duddy/config.json';
+}
+
+/**
+ * Проверяет ключ Duddy Provider, сохраняет его и выбирает первую модель.
+ * Если ключ не подошёл, сессия и конфиг остаются прежними.
+ *
+ * @param {object} session - Текущая сессия Duddy
+ * @param {string} key - Ключ Duddy Provider
+ * @returns {Promise<{ ok: boolean, message: string }>}
+ */
+export async function connectDuddy(session, key) {
+  let models;
+  try {
+    models = await fetchDuddyModels(key);
+  } catch (err) {
+    const message = err.status === 401
+      ? 'Ключ Duddy не подошёл — проверьте его и повторите /login duddy'
+      : 'Duddy Provider не отвечает — попробуйте позже';
+    return { ok: false, message };
+  }
+  if (models.length === 0) return { ok: false, message: 'Для этого ключа Duddy нет моделей' };
+
+  saveConfig({ duddyApiKey: key });
+  clearCatalogCache('duddy');
+  const selected = await selectModel(session, models[0].id, 'duddy');
+  return selected.ok ? { ok: true, message: `Подключён Duddy · модель: ${models[0].id}` } : selected;
 }
 
 /**

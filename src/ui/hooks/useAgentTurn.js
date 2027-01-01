@@ -1,26 +1,28 @@
 /**
- * @fileoverview Отправка сообщений, управление очередью ввода и агентный цикл
+ * @fileoverview Отправка сообщений модели из чата, очередь ввода и отмена ответа
  */
 
 import { useState, useRef, useCallback } from 'react';
 import { runAgentTurn } from '../../agent/agent.js';
-import { formatDuration } from '../../render/formatter.js';
 import { commitTurn, commitFailedTurn } from '../../agent/history.js';
-import { handleModelError, errorText } from '../../llm/errors.js';
-import { clearModelBusy } from '../../models/status.js';
-import { fetchKeyInfo } from '../../llm/modelInfo.js';
-import { buildUserContent } from '../../images/images.js';
 import { PLAN_MODE_PROMPT } from '../../agent/modes.js';
-import { systemPromptFor } from '../../session/config.js';
-import { buildDoneItem, createTurnEvents } from './turnEvents.js';
+import { buildUserContent } from '../../images/images.js';
+import { handleModelError, errorText } from '../../llm/errors.js';
+import { fetchKeyInfo } from '../../llm/modelInfo.js';
+import { clearModelBusy } from '../../models/status.js';
+import { formatDuration } from '../../render/formatter.js';
 import { requestsSuffix } from '../../render/toolDisplay.js';
+import { systemPromptFor } from '../../session/config.js';
+import { activeTime } from '../../tools/approval.js';
+import { buildDoneItem, createTurnEvents } from './turnEvents.js';
 import { useCompaction } from './useCompaction.js';
 
 /**
- * Хук агентного цикла исполнения запросов пользователя
+ * Хук хода агента. Состояние (useState) перерисовывает экран, а ref хранит то,
+ * что асинхронному коду нужно видеть сразу, не дожидаясь перерисовки.
  *
- * @param {object} params
- * @returns {object}
+ * @param {object} params - Сессия и функции экрана из App.js
+ * @returns {object} Состояние хода и действия: handleSend, abort, compactNow
  */
 export function useAgentTurn({
   session,
@@ -29,8 +31,8 @@ export function useAgentTurn({
   setLiveTools,
   commitLiveText,
   queueLiveText,
+  resetLiveText,
   liveTextBufferRef,
-  modelLabelRef,
   setTranscript,
   addNote,
   setDraft,
@@ -47,177 +49,156 @@ export function useAgentTurn({
   const changesRef = useRef(new Map());
   const sendRef = useRef(null);
 
-  const { maybeCompactBeforeTurn, compactNow: rawCompactNow } = useCompaction({
-    session,
-    busyRef,
-    abortControllerRef,
-    setStatus,
-    setPhase,
-    setStartedAt,
-    addNote
-  });
+  // Начало и конец работы одинаковы для ответа модели и для /compact
+  const startWork = useCallback((firstPhase) => {
+    const now = Date.now();
+    busyRef.current = true;
+    abortControllerRef.current = new AbortController();
+    setStatus('working');
+    setPhase(firstPhase);
+    setStartedAt(now);
+    return { startMs: now, signal: abortControllerRef.current.signal };
+  }, []);
 
-  const compactNow = useCallback(async () => {
-    await rawCompactNow();
-    if (queueRef.current.length > 0) {
-      const queuedItems = queueRef.current;
-      queueRef.current = [];
-      setQueued([]);
-      const joined = queuedItems.join('\n\n');
-      setTimeout(() => sendRef.current?.(joined), 0);
-    }
-  }, [rawCompactNow]);
+  const finishWork = useCallback(() => {
+    busyRef.current = false;
+    abortControllerRef.current = null;
+    setStatus('idle');
+    setPhase('thinking');
+    setStartedAt(null);
+  }, []);
+
+  /** Забирает из очереди всё, что пользователь написал во время ответа */
+  const takeQueued = useCallback(() => {
+    const taken = queueRef.current;
+    queueRef.current = [];
+    setQueued([]);
+    return taken;
+  }, []);
+
+  /** Отправляет очередь отдельным ходом. Через setTimeout: сначала должен завершиться текущий */
+  const sendQueued = useCallback(() => {
+    const texts = takeQueued();
+    if (texts.length > 0) setTimeout(() => sendRef.current(texts.join('\n\n')), 0);
+  }, [takeQueued]);
+
+  const { compactBeforeTurn, compactNow } = useCompaction({
+    session, busyRef, startWork, finishWork, setPhase, addNote, onDone: sendQueued
+  });
 
   const abort = useCallback(() => {
     abortControllerRef.current?.abort();
   }, []);
 
-  const handleSend = async (userText, images = []) => {
-    const trimmed = userText.trim();
-    if (!trimmed) return;
+  /** Собирает запрос: системный промпт + история + новое сообщение */
+  const buildMessages = (content) => {
+    const prompt = systemPromptFor(session);
+    const isPlan = toolCtxRef.current?.mode === 'plan';
+    return [
+      { role: 'system', content: isPlan ? `${prompt}\n\n${PLAN_MODE_PROMPT}` : prompt },
+      ...(session.messages || []),
+      { role: 'user', content }
+    ];
+  };
 
-    if (busyRef.current) {
-      if (trimmed.startsWith('/')) {
-        addNote('warn', 'Команды недоступны во время ответа — дождитесь завершения или нажмите Esc');
-        return;
-      }
-      queueRef.current.push(trimmed);
-      setQueued([...queueRef.current]);
+  const showSuccess = ({ elapsedMs, requestCount }) => {
+    session.lastTurnMs = elapsedMs;
+    clearModelBusy(session.provider, session.model);
+    setTranscript(prev => [...prev, buildDoneItem(elapsedMs, changesRef.current, requestCount)]);
+
+    // Остаток лимита обновляется в фоне, его ошибка ходу не мешает
+    if (session.apiKey) {
+      fetchKeyInfo(session.apiKey, session.provider)
+        .then(info => {
+          if (info) session.keyInfo = info;
+        })
+        .catch(() => {});
+    }
+  };
+
+  const showFailure = (err, { aborted, kept, startMs }) => {
+    const requests = requestsSuffix(err.requestCount);
+    if (aborted) {
+      addNote('warn', `Остановлено · ${formatDuration(activeTime(startMs, toolCtxRef.current))}${requests}`);
       return;
     }
+    const hints = [
+      handleModelError(err, session),
+      kept && 'Контекст хода сохранён — можно написать «продолжай».'
+    ];
+    addNote('error', errorText(err) + requests, hints.filter(Boolean).join(' '));
+  };
 
-    if (trimmed.startsWith('/')) {
-      await handleCommand(trimmed);
-      return;
-    }
-
-    busyRef.current = true;
+  const runTurn = async (text, images) => {
+    const { startMs, signal } = startWork('thinking');
     changesRef.current.clear();
-    setTranscript(prev => [...prev, { type: 'user', text: trimmed }]);
-    setStatus('working');
-    setPhase('thinking');
-    const startMs = Date.now();
-    setStartedAt(startMs);
-
-    abortControllerRef.current = new AbortController();
-    modelLabelRef.current = session.model;
     liveTextBufferRef.current = '';
+    setTranscript(prev => [...prev, { type: 'user', text }]);
 
-    const content = buildUserContent(trimmed, images);
+    const content = buildUserContent(text, images);
     let succeeded = false;
 
     try {
-      await maybeCompactBeforeTurn(abortControllerRef.current.signal);
-
-      const basePrompt = systemPromptFor(session);
-      const systemContent = toolCtxRef.current?.mode === 'plan'
-        ? `${basePrompt}\n\n${PLAN_MODE_PROMPT}`
-        : basePrompt;
-
-      const messagesToSend = [
-        { role: 'system', content: systemContent },
-        ...(session.messages || []),
-        { role: 'user', content }
-      ];
-
-      const { finalText, newMessages, lastUsage, elapsedMs, requestCount } = await runAgentTurn({
+      await compactBeforeTurn(signal);
+      const result = await runAgentTurn({
         session,
-        messages: messagesToSend,
+        messages: buildMessages(content),
         toolCtx: toolCtxRef.current,
-        signal: abortControllerRef.current.signal,
+        signal,
         events: createTurnEvents({
-          queueRef,
-          setQueued,
+          session,
+          takeQueued,
           commitLiveText,
+          queueLiveText,
+          resetLiveText,
           setTranscript,
           setPhase,
-          session,
-          modelLabelRef,
-          queueLiveText,
+          addNote,
           liveToolsRef,
           setLiveTools,
           changesRef
         })
       });
-
-      commitTurn(session, content, newMessages, finalText);
+      commitTurn(session, content, result.newMessages, result.finalText);
       succeeded = true;
-      clearModelBusy(session.provider, session.model);
-
-      const turnElapsed = elapsedMs ?? Math.max(0, Date.now() - startMs - (toolCtxRef.current?.approvalWaitMs || 0));
-      session.lastTurnMs = turnElapsed;
-      if (lastUsage) {
-        session.lastUsage = lastUsage;
-      }
-
-      setTranscript(prev => [
-        ...prev,
-        buildDoneItem(turnElapsed, changesRef.current, requestCount)
-      ]);
-
-      if (session.apiKey) {
-        fetchKeyInfo(session.apiKey, session.provider)
-          .then(info => {
-            if (info) session.keyInfo = info;
-          })
-          .catch(() => {});
-      }
+      showSuccess(result);
     } catch (err) {
       const kept = commitFailedTurn(session, content, err);
-      if (err.name === 'AbortError' || abortControllerRef.current?.signal.aborted) {
-        const stoppedElapsed = Math.max(0, Date.now() - startMs - (toolCtxRef.current?.approvalWaitMs || 0));
-        setTranscript(prev => [
-          ...prev,
-          {
-            type: 'note',
-            level: 'warn',
-            text: `Остановлено · ${formatDuration(stoppedElapsed)}${requestsSuffix(err.requestCount)}`
-          }
-        ]);
-      } else {
-        const hint = handleModelError(err, session);
-        setTranscript(prev => [
-          ...prev,
-          {
-            type: 'note',
-            level: 'error',
-            text: errorText(err) + requestsSuffix(err.requestCount),
-            hint: kept
-              ? (hint
-                  ? `${hint} Контекст хода сохранён — можно написать «продолжай».`
-                  : 'Контекст хода сохранён — можно написать «продолжай».')
-              : hint
-          }
-        ]);
-      }
+      showFailure(err, { aborted: err.name === 'AbortError' || signal.aborted, kept, startMs });
     } finally {
       commitLiveText();
       liveToolsRef.current = [];
       setLiveTools([]);
-      setStatus('idle');
-      setPhase('thinking');
-      setStartedAt(null);
-      busyRef.current = false;
+      finishWork();
+    }
 
-      if (queueRef.current.length > 0) {
-        const queuedItems = queueRef.current;
-        queueRef.current = [];
-        setQueued([]);
-        if (succeeded) {
-          const joined = queuedItems.join('\n\n');
-          setTimeout(() => {
-            if (typeof sendRef.current === 'function') {
-              sendRef.current(joined);
-            }
-          }, 0);
-        } else {
-          const joined = queuedItems.join(' ');
-          setDraft(d => ({ text: joined, key: d.key + 1 }));
-        }
-      }
+    if (succeeded) {
+      sendQueued();
+    } else if (queueRef.current.length > 0) {
+      // После ошибки или Esc очередь возвращается в поле ввода: пользователь решит сам
+      const text = takeQueued().join(' ');
+      setDraft(draft => ({ text, key: draft.key + 1 }));
     }
   };
 
+  const handleSend = async (userText, images = []) => {
+    const text = userText.trim();
+    if (!text) return;
+    const isCommand = text.startsWith('/');
+
+    if (busyRef.current && isCommand) {
+      addNote('warn', 'Команды недоступны во время ответа — дождитесь завершения или нажмите Esc');
+    } else if (busyRef.current) {
+      queueRef.current.push(text);
+      setQueued([...queueRef.current]);
+    } else if (isCommand) {
+      await handleCommand(text);
+    } else {
+      await runTurn(text, images);
+    }
+  };
+
+  // Отложенная отправка должна вызвать handleSend из последней перерисовки, а не устаревший
   sendRef.current = handleSend;
 
   return {

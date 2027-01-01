@@ -1,110 +1,90 @@
-/**
- * @fileoverview Обработка дельт потокового ответа модели (текст, вызовы инструментов, рассуждения)
- */
+/** @fileoverview Сборка ответа из частей потока: текст, рассуждения, вызовы инструментов, расход */
 
-import { accumulateToolCallDelta } from './toolCalls.js';
+import { createThinkFilter } from './thinkFilter.js';
+import { createToolCallCollector } from './toolCalls.js';
+
+// Некоторые модели (Nemotron) начинают ответ рассуждениями обычным текстом, без тегов
+const PREAMBLE_START = /Here's a thinking process:/i;
+// Рассуждения закончились: после пустой строки идёт сам ответ
+const PREAMBLE_END = /^[\s\S]*?\n\n(?=```|<!|[А-Яа-я#]|Here is|Вот)/;
+
+// Сбой шаблона модели (INTELLECT-4): рассуждения идут обычным текстом, а перед ответом
+// вылезают служебные метки «<｜user｜><｜content｜>»
+const LEAKED_MARKERS = /<｜\w+｜>\s*<｜content｜>\s*/;
 
 /**
- * Создает обработчик дельт потокового ответа модели
- *
- * @param {object} params - Параметры обработчика дельт
- * @param {object} params.state - Состояние накопления вызовов инструментов
- * @param {object} params.thinkFilter - Потоковый фильтр рассуждений
- * @param {(model: string) => void} [params.onModel] - Колбэк при получении имени модели
- * @param {(think: string) => void} [params.onReasoning] - Колбэк рассуждений
- * @param {() => boolean} params.hasResponse - Проверка наличия уже полученного текстового ответа
- * @returns {object} Объект с методами обработки чанков и состоянием
+ * @param {object} callbacks
+ * @param {(text: string) => void} [callbacks.onText] - Текст ответа
+ * @param {(text: string) => void} [callbacks.onTextReset] - Прежний текст был рассуждениями, ответ — только это
+ * @param {(think: string) => void} [callbacks.onReasoning] - Рассуждения
+ * @param {(model: string) => void} [callbacks.onModel] - Имя модели, один раз
+ * @returns {{ handleChunk: (chunk: object) => void, finish: () => object }}
  */
-export function createDeltaHandler({
-  state,
-  thinkFilter,
-  onModel,
-  onReasoning,
-  hasResponse
-}) {
+export function createDeltaHandler({ onText, onTextReset, onReasoning, onModel }) {
+  let answer = '';
   let routedModel = '';
-  let modelReported = false;
   let usage = null;
-  let inThinkingProcess = false;
-  let thinkingProcessBuffer = '';
+  let preamble = ''; // не пустая, пока идут рассуждения без тегов
 
-  function handleChunk(chunk) {
-    if (chunk.model) {
-      routedModel = chunk.model;
-      if (!modelReported) {
-        modelReported = true;
-        if (typeof onModel === 'function') {
-          onModel(routedModel);
-        }
+  const toolCalls = createToolCallCollector();
+  const thinkFilter = createThinkFilter(
+    (text) => {
+      answer += text;
+      // Метка всегда кончается на «>», остальной текст проверять незачем
+      const leak = text.includes('>') && answer.match(LEAKED_MARKERS);
+      if (leak) {
+        answer = answer.slice(leak.index + leak[0].length);
+        onTextReset?.(answer);
+        return;
       }
-    }
+      onText?.(text);
+    },
+    (think) => onReasoning?.(think)
+  );
 
-    if (chunk.usage) {
-      usage = chunk.usage;
-    }
-
-    const delta = chunk.choices?.[0]?.delta;
-    if (!delta) return;
-
-    // Accumulate tool calls if any
-    if (delta.tool_calls) {
-      for (const tc of delta.tool_calls) {
-        accumulateToolCallDelta(state, tc);
-      }
-    }
-
-    // Forward reasoning tokens (DeepSeek R1, Nemotron, etc.; присылают мысли в reasoning_content)
-    const reasoning = delta.reasoning || delta.reasoning_content;
-    if (reasoning) {
-      if (typeof onReasoning === 'function') {
-        onReasoning(reasoning);
-      }
-    }
-
-    if (delta.content) {
-      let content = delta.content;
-
-      // Suppress plain-text thinking process preamble (e.g. from Nemotron)
-      if (!hasResponse() && !thinkingProcessBuffer && /Here\x27s a thinking process:/i.test(content)) {
-        inThinkingProcess = true;
-      }
-
-      if (inThinkingProcess) {
-        thinkingProcessBuffer += content;
-        if (/\n\n(```|<!|[А-Яа-я#]|Here is|Вот)/.test(content)) {
-          inThinkingProcess = false;
-          content = content.replace(/^[\s\S]*?\n\n(?=```|<!|[А-Яа-я#]|Here is|Вот)/, '');
-          thinkingProcessBuffer = '';
-        } else {
-          if (typeof onReasoning === 'function') {
-            onReasoning(content);
-          }
-          return;
-        }
-      }
-
-      if (content) {
-        thinkFilter.push(content);
-      }
-    }
-  }
-
-  function flushPendingThinking() {
-    if (inThinkingProcess && thinkingProcessBuffer) {
-      inThinkingProcess = false;
-      thinkFilter.push(thinkingProcessBuffer);
-      thinkingProcessBuffer = '';
+  function handleContent(content) {
+    const isPreamble = preamble || (!answer && PREAMBLE_START.test(content));
+    if (!isPreamble) {
+      thinkFilter.push(content);
+    } else if (PREAMBLE_END.test(content)) {
+      preamble = '';
+      thinkFilter.push(content.replace(PREAMBLE_END, ''));
+    } else {
+      preamble += content;
+      onReasoning?.(content);
     }
   }
 
   return {
-    handleChunk,
-    flushPendingThinking,
-    get usage() {
-      return usage;
+    handleChunk(chunk) {
+      if (chunk.model) {
+        if (!routedModel) onModel?.(chunk.model);
+        routedModel = chunk.model;
+      }
+      // Расход приходит в последней части, где текста уже нет
+      if (chunk.usage) usage = chunk.usage;
+
+      const delta = chunk.choices?.[0]?.delta;
+      if (!delta) return;
+      for (const part of delta.tool_calls || []) {
+        toolCalls.add(part);
+      }
+      // Поле с рассуждениями у провайдеров называется по-разному
+      const reasoning = delta.reasoning || delta.reasoning_content;
+      if (reasoning) onReasoning?.(reasoning);
+      if (delta.content) handleContent(delta.content);
     },
-    get routedModel() {
-      return routedModel;
+
+    finish() {
+      // Ответ так и не начался, значит весь этот текст и был ответом
+      thinkFilter.push(preamble);
+      thinkFilter.end();
+      return {
+        content: answer,
+        toolCalls: toolCalls.calls.length > 0 ? toolCalls.calls : null,
+        usage,
+        routedModel
+      };
     }
   };
 }

@@ -1,64 +1,50 @@
-/**
- * @fileoverview Пользовательский хук управления историей введённых сообщений (shell-стиль, клавиши ↑/↓)
- */
+/** @fileoverview История отправленных сообщений: клавиши ↑ и ↓, как в терминале */
 
 import { useRef } from 'react';
 
 /**
- * Хук навигации по истории сообщений в shell-стиле
- *
  * @param {object} params
- * @param {(value: string) => void} params.setValueAtEnd - Функция установки значения поля ввода
- * @returns {object} Методы управления историей ввода
+ * @param {(value: string) => void} params.setValueAtEnd - Подставить текст в поле ввода
+ * @returns {{ up: (current: string) => void, down: () => void, push: (text: string) => void, reset: () => void,
+ *   isBrowsing: () => boolean, setBrowsing: (value: boolean) => void }}
  */
 export function useInputHistory({ setValueAtEnd }) {
-  const historyRef = useRef([]);
-  const historyIndexRef = useRef(-1);
-  const tempInputRef = useRef('');
+  const sentRef = useRef([]);
+  // Сколько шагов назад от последнего сообщения. 0 — пользователь пишет новое
+  const stepRef = useRef(0);
+  const unsentRef = useRef('');
+  // Текст в поле взят из истории и не менялся руками
+  const browsingRef = useRef(false);
 
-  const navigateUp = (currentValue) => {
-    const hist = historyRef.current;
-    if (hist.length === 0) return;
-
-    if (historyIndexRef.current === -1) {
-      tempInputRef.current = currentValue;
-    }
-    const nextIdx = historyIndexRef.current + 1;
-    if (nextIdx < hist.length) {
-      historyIndexRef.current = nextIdx;
-      setValueAtEnd(hist[hist.length - 1 - nextIdx]);
-    }
-  };
-
-  const navigateDown = () => {
-    const hist = historyRef.current;
-    if (historyIndexRef.current > 0) {
-      const nextIdx = historyIndexRef.current - 1;
-      historyIndexRef.current = nextIdx;
-      setValueAtEnd(hist[hist.length - 1 - nextIdx]);
-    } else if (historyIndexRef.current === 0) {
-      historyIndexRef.current = -1;
-      setValueAtEnd(tempInputRef.current);
-    }
-  };
-
-  const pushHistory = (text) => {
-    const trimmed = text.trim();
-    if (trimmed) {
-      historyRef.current.push(trimmed);
-    }
-    historyIndexRef.current = -1;
-    tempInputRef.current = '';
-  };
-
-  const resetHistoryIndex = () => {
-    historyIndexRef.current = -1;
+  const goTo = (step) => {
+    stepRef.current = step;
+    browsingRef.current = step > 0;
+    setValueAtEnd(step === 0 ? unsentRef.current : sentRef.current.at(-step));
   };
 
   return {
-    navigateUp,
-    navigateDown,
-    pushHistory,
-    resetHistoryIndex
+    up: (current) => {
+      if (stepRef.current >= sentRef.current.length) return;
+      // Недописанный текст вернётся по ↓
+      if (stepRef.current === 0) unsentRef.current = current;
+      goTo(stepRef.current + 1);
+    },
+    down: () => {
+      if (stepRef.current > 0) goTo(stepRef.current - 1);
+    },
+    push: (text) => {
+      sentRef.current.push(text);
+      stepRef.current = 0;
+      unsentRef.current = '';
+      browsingRef.current = false;
+    },
+    reset: () => {
+      stepRef.current = 0;
+      browsingRef.current = false;
+    },
+    isBrowsing: () => browsingRef.current,
+    setBrowsing: (value) => {
+      browsingRef.current = value;
+    }
   };
 }

@@ -1,5 +1,5 @@
 /**
- * @fileoverview Сжатие истории диалога в пересказ при заполнении окна контекста модели
+ * @fileoverview Сжатие истории диалога в пересказ, когда окно контекста модели почти заполнено
  */
 
 import { streamWithRetry } from '../llm/retry.js';
@@ -9,6 +9,9 @@ export const COMPACT_THRESHOLD = 0.8;
 export const KEEP_RECENT_TURNS = 2;
 // Текст для пересказа должен занимать не больше ~60–75% окна, чтобы осталось место под ответ
 export const SUMMARY_INPUT_CHARS_PER_TOKEN = 1.5;
+
+const MAX_ARGUMENT_CHARS = 300;
+const MAX_RESULT_CHARS = 1500;
 
 export const SUMMARY_PROMPT =
   'Сжать историю диалога пользователя с ассистентом-агентом для продолжения работы.\n' +
@@ -22,167 +25,140 @@ export const SUMMARY_PROMPT =
   'Без вступлений и оценок, маркированным списком, не длиннее 1500 слов.';
 
 /**
- * Проверяет, требуется ли сжатие истории диалога из-за заполнения окна контекста.
+ * Проверяет, занял ли последний запрос 80% окна или больше. Если размеры неизвестны, сжимать не нужно.
  *
- * @param {object} session - Текущая сессия Duddy
- * @returns {boolean} true, если окно контекста заполнено на 80% и более
+ * @param {object} session - Текущая сессия
+ * @returns {boolean}
  */
 export function needsCompaction(session) {
-  const total = session?.lastUsage?.total_tokens;
-  const contextLength = session?.contextLength;
-  if (typeof total !== 'number' || typeof contextLength !== 'number' || contextLength <= 0) {
-    return false;
-  }
-  return total >= contextLength * COMPACT_THRESHOLD;
+  const used = session.lastUsage?.total_tokens;
+  const limit = session.contextLength;
+  return used > 0 && limit > 0 && used >= limit * COMPACT_THRESHOLD;
 }
 
 /**
- * Разделяет сообщения истории на старую часть для сжатия и недавние ходы,
- * сохраняемые дословно. Граница всегда проходит по сообщению пользователя,
- * поэтому пары assistant.tool_calls ↔ tool не разрываются.
+ * Делит историю на старую часть (для пересказа) и последние ходы (останутся дословно).
+ * Граница всегда перед сообщением пользователя: вызов инструмента нельзя отрывать от его результата.
  *
- * @param {Array<object>} messages - Массив сообщений истории
- * @param {number} [keepTurns=KEEP_RECENT_TURNS] - Число последних ходов пользователя
+ * @param {Array<object>} messages - История
+ * @param {number} [keepTurns] - Сколько последних ходов оставить
  * @returns {{ old: Array<object>, recent: Array<object> }}
  */
 export function splitHistory(messages, keepTurns = KEEP_RECENT_TURNS) {
-  if (!Array.isArray(messages) || messages.length === 0) {
-    return { old: [], recent: [] };
-  }
-  const userIndices = [];
-  for (let i = 0; i < messages.length; i++) {
-    if (messages[i]?.role === 'user') {
-      userIndices.push(i);
-    }
-  }
-  if (userIndices.length <= keepTurns) {
-    return { old: [], recent: [...messages] };
-  }
-  const cutoff = userIndices[userIndices.length - keepTurns];
-  return {
-    old: messages.slice(0, cutoff),
-    recent: messages.slice(cutoff)
-  };
+  const turnStarts = [];
+  messages.forEach((msg, i) => {
+    if (msg.role === 'user') turnStarts.push(i);
+  });
+
+  const cutoff = turnStarts.length > keepTurns ? turnStarts.at(-keepTurns) : 0;
+  return { old: messages.slice(0, cutoff), recent: messages.slice(cutoff) };
+}
+
+/** Возвращает текст сообщения. Содержимое бывает строкой или списком частей (текст, изображения) */
+function contentToText(content) {
+  if (!Array.isArray(content)) return content || '';
+  return content
+    .map((part) => (part.type === 'image_url' ? '[изображение]' : part.text || ''))
+    .join('');
+}
+
+/** Превращает одно сообщение истории в строки текста */
+function messageToLines(msg) {
+  const text = contentToText(msg.content);
+  if (msg.role === 'user') return [`Пользователь: ${text}`];
+  if (msg.role === 'tool') return [`Результат ${msg.name || 'tool'}: ${text.slice(0, MAX_RESULT_CHARS)}`];
+  if (msg.role !== 'assistant') return [];
+
+  const calls = (msg.tool_calls || []).map(({ function: fn }) =>
+    `Вызов инструмента ${fn?.name || 'tool'}: ${(fn?.arguments || '').slice(0, MAX_ARGUMENT_CHARS)}`);
+  return text ? [`Duddy: ${text}`, ...calls] : calls;
 }
 
 /**
- * Извлекает текстовое содержимое сообщения (склеивает части, заменяет изображения).
+ * Превращает историю в обычный текст для пересказа. Если он длиннее maxChars, отрезается начало.
  *
- * @param {string|Array<object>} content - Содержимое сообщения
+ * @param {Array<object>} messages - История
+ * @param {number} [maxChars] - Максимальная длина
  * @returns {string}
  */
-function formatContent(content) {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    return content.map(part => {
-      if (typeof part === 'string') return part;
-      if (part?.type === 'text') return part.text || '';
-      if (part?.type === 'image_url') return '[изображение]';
-      return '';
-    }).join('');
-  }
-  return '';
+export function historyToText(messages, maxChars = Infinity) {
+  const text = messages.flatMap(messageToLines).join('\n');
+  return text.length > maxChars ? `[начало истории обрезано]\n${text.slice(-maxChars)}` : text;
 }
 
 /**
- * Превращает массив сообщений истории в форматированный текст для модели пересказа.
+ * Просит модель пересказать сообщения.
  *
- * @param {Array<object>} messages - Массив сообщений
- * @param {number} [maxChars] - Максимальная длина текста
- * @returns {string}
- */
-export function historyToText(messages, maxChars) {
-  if (!Array.isArray(messages)) return '';
-  const lines = [];
-  for (const msg of messages) {
-    if (!msg) continue;
-    if (msg.role === 'user') {
-      lines.push(`Пользователь: ${formatContent(msg.content)}`);
-    } else if (msg.role === 'assistant') {
-      if (msg.content) {
-        lines.push(`Duddy: ${formatContent(msg.content)}`);
-      }
-      for (const call of msg.tool_calls || []) {
-        const name = call.function?.name || 'tool';
-        const rawArgs = call.function?.arguments || '';
-        const args = rawArgs.length > 300 ? rawArgs.slice(0, 300) : rawArgs;
-        lines.push(`Вызов инструмента ${name}: ${args}`);
-      }
-    } else if (msg.role === 'tool') {
-      const name = msg.name || 'tool';
-      const rawContent = formatContent(msg.content);
-      const content = rawContent.length > 1500 ? rawContent.slice(0, 1500) : rawContent;
-      lines.push(`Результат ${name}: ${content}`);
-    }
-  }
-  let text = lines.join('\n');
-  if (typeof maxChars === 'number' && maxChars > 0 && text.length > maxChars) {
-    text = '[начало истории обрезано]\n' + text.slice(text.length - maxChars);
-  }
-  return text;
-}
-
-/**
- * Выполняет сжатие старой части истории диалога в пересказ через вызов модели.
- *
- * @param {object} session - Текущая сессия Duddy
- * @param {object} [options={}]
+ * @param {object} session - Текущая сессия
+ * @param {Array<object>} messages - Что пересказать
+ * @param {object} [options]
  * @param {AbortSignal} [options.signal] - Сигнал отмены
- * @param {Function} [options.onRequest] - Колбэк перед HTTP-запросом
+ * @param {Function} [options.onRequest] - Вызывается перед каждым HTTP-запросом
+ * @returns {Promise<string>}
+ */
+export async function summarize(session, messages, { signal, onRequest } = {}) {
+  const maxChars = Math.max(8000, Math.floor((session.contextLength || 32000) * SUMMARY_INPUT_CHARS_PER_TOKEN));
+  const askSummary = () => streamChatCompletion({
+    provider: session.provider,
+    apiKey: session.apiKey,
+    model: session.model,
+    sessionId: session.id,
+    messages: [
+      { role: 'system', content: SUMMARY_PROMPT },
+      { role: 'user', content: historyToText(messages, maxChars) }
+    ],
+    temperature: 0.2,
+    reasoningEffort: session.reasoningEffort,
+    signal,
+    onRequest
+  });
+
+  const result = await streamWithRetry(askSummary, { signal, canRetry: () => true });
+  const summary = (result?.content || '').trim();
+  if (!summary) throw new Error('Модель вернула пустой пересказ истории');
+  return summary;
+}
+
+/** Сообщения, которые занимают в истории место пересказанных */
+export function summaryMessages(summary) {
+  return [
+    { role: 'user', content: '[Сжатая история предыдущего диалога]\n\n' + summary },
+    { role: 'assistant', content: 'Понял, продолжаю с учётом этой истории.' }
+  ];
+}
+
+/**
+ * Просит модель пересказать старую часть истории и заменяет её этим пересказом.
+ *
+ * @param {object} session - Текущая сессия
+ * @param {object} [options]
+ * @param {AbortSignal} [options.signal] - Сигнал отмены
+ * @param {Function} [options.onRequest] - Вызывается перед каждым HTTP-запросом
  * @returns {Promise<{ compacted: boolean, removed?: number }>}
  */
 export async function compactHistory(session, { signal, onRequest } = {}) {
   const { old, recent } = splitHistory(session.messages || []);
-  if (old.length === 0) {
-    return { compacted: false };
-  }
+  if (old.length === 0) return { compacted: false };
 
-  const maxChars = Math.max(8000, Math.floor((session.contextLength || 32000) * SUMMARY_INPUT_CHARS_PER_TOKEN));
-  const res = await streamWithRetry(
-    () => streamChatCompletion({
-      provider: session.provider,
-      apiKey: session.apiKey,
-      model: session.model,
-      sessionId: session.id,
-      messages: [
-        { role: 'system', content: SUMMARY_PROMPT },
-        { role: 'user', content: historyToText(old, maxChars) }
-      ],
-      temperature: 0.2,
-      reasoningEffort: session.reasoningEffort,
-      signal,
-      onRequest
-    }),
-    {
-      signal,
-      canRetry: () => true
-    }
-  );
-
-  const summary = (res?.content || '').trim();
-  if (!summary) {
-    throw new Error('Модель вернула пустой пересказ истории');
-  }
-
-  session.messages = [
-    { role: 'user', content: '[Сжатая история предыдущего диалога]\n\n' + summary },
-    { role: 'assistant', content: 'Понял, продолжаю с учётом этой истории.' },
-    ...recent
-  ];
-  session.lastUsage = null;
-
+  const summary = await summarize(session, old, { signal, onRequest });
+  replaceHistory(session, [...summaryMessages(summary), ...recent]);
   return { compacted: true, removed: old.length };
 }
 
 /**
- * Запасной вариант при сбое сжатия: удаляет старые сообщения, сохраняя последние 2 хода.
+ * Запасной вариант, если пересказ не удался: удаляет старые сообщения, последние 2 хода остаются.
  *
- * @param {object} session - Текущая сессия Duddy
- * @returns {number} Число удалённых сообщений
+ * @param {object} session - Текущая сессия
+ * @returns {number} Сколько сообщений удалено
  */
 export function dropOldHistory(session) {
   const { old, recent } = splitHistory(session.messages || []);
-  session.messages = recent;
-  session.lastUsage = null;
+  replaceHistory(session, recent);
   return old.length;
+}
+
+/** Меняет историю и сбрасывает расход: он относился к старой, длинной истории */
+function replaceHistory(session, messages) {
+  session.messages = messages;
+  session.lastUsage = null;
 }

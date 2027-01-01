@@ -1,250 +1,171 @@
-/**
- * @fileoverview Корневой компонент TUI-интерфейса Duddy (Ink)
- */
+/** @fileoverview Корень чата: собирает экран из хуков (состояние) и компонентов (внешний вид) */
 
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { Box, useApp, useInput, useWindowSize, measureElement } from 'ink';
-import { Transcript } from './Transcript.js';
-import { StatusBar } from './StatusBar.js';
+import { nextMode } from '../agent/modes.js';
+import { findModel } from '../models/catalog.js';
 import { InputBox } from './InputBox.js';
 import { LiveOutput } from './LiveOutput.js';
 import { Overlay } from './Overlay.js';
+import { StatusBar } from './StatusBar.js';
+import { Transcript } from './Transcript.js';
 import { WorkingIndicator } from './WorkingIndicator.js';
+import { commandsFor } from './commands/commands.js';
+import { runCommand } from './commands/runCommand.js';
+import { useAgentTurn } from './hooks/useAgentTurn.js';
 import { useLiveOutput } from './hooks/useLiveOutput.js';
-import { useToolContext } from './hooks/useToolContext.js';
 import { useLoginFlows } from './hooks/useLoginFlows.js';
 import { useResizeRedraw } from './hooks/useResizeRedraw.js';
-import { useCommands } from './hooks/useCommands.js';
-import { openThemePicker } from './commands/themeCommand.js';
-import { useAgentTurn } from './hooks/useAgentTurn.js';
-import { listModels, findModel } from '../models/catalog.js';
-import { loadConfig } from '../session/config.js';
-import { fetchKeyInfo, getModelContextLength } from '../llm/modelInfo.js';
-import { nextMode } from '../agent/modes.js';
-import { checkForUpdate, updateMessage } from '../update/update.js';
-import { commandsFor } from './commands/commands.js';
-import { warmupLocalModel } from '../llm/warmup.js';
-import { getProvider } from '../llm/providers.js';
+import { useStartup } from './hooks/useStartup.js';
+import { useToolContext } from './hooks/useToolContext.js';
 
 const h = React.createElement;
 
+const EXIT_CONFIRM_MS = 2500;
+
 /**
- * Главный компонент приложения Duddy TUI
- *
  * @param {object} props
- * @param {object} props.session - Сессия пользователя
+ * @param {object} props.session
  * @returns {React.ReactElement}
  */
 export function App({ session }) {
   const app = useApp();
-
-  const [transcript, setTranscript] = useState([{ type: 'banner' }]);
-  const [staticKey, setStaticKey] = useState(0);
-  // staticKey, при котором история перестала помещаться на экран и ушла в Static.
-  // /clear, смена темы и ресайз меняют staticKey и тем самым возвращают историю наверх экрана.
-  const [flushedKey, setFlushedKey] = useState(-1);
-  const flushed = flushedKey === staticKey;
   const { rows } = useWindowSize();
-  const contentRef = useRef(null);
-  const contentInnerRef = useRef(null);
+
+  // transcript — история на экране, overlay — открытое окно, draft — текст, который вернулся в поле ввода
+  const [transcript, setTranscript] = useState([{ type: 'banner' }]);
   const [overlay, setOverlay] = useState(null);
   const [draft, setDraft] = useState({ text: '', key: 0 });
 
-  const lastSigintRef = useRef(0);
-  const modelLabelRef = useRef('');
-  const handleCommandRef = useRef(null);
+  // Смена staticKey (/clear, тема, ресайз) печатает историю заново с верха экрана.
+  // flushedKey запоминает, при каком staticKey история перестала помещаться на экран
+  const [staticKey, setStaticKey] = useState(0);
+  const [flushedKey, setFlushedKey] = useState(-1);
+  const flushed = flushedKey === staticKey;
+  const viewportRef = useRef(null);
+  const contentRef = useRef(null);
+  const lastCtrlCRef = useRef(0);
 
-  const addNote = useCallback((level, text) => {
-    setTranscript(prev => [...prev, { type: 'note', level, text }]);
+  const addNote = useCallback((level, text, hint) => {
+    setTranscript(prev => [...prev, { type: 'note', level, text, hint }]);
   }, []);
 
-  const {
-    liveText,
-    liveTools,
-    liveToolsRef,
-    liveTextBufferRef,
-    setLiveTools,
-    commitLiveText,
-    queueLiveText
-  } = useLiveOutput({ setTranscript, modelLabelRef });
-
+  const live = useLiveOutput({ setTranscript });
   const { toolCtxRef, mode, setMode } = useToolContext({
     session,
-    liveToolsRef,
-    setLiveTools,
-    setOverlay
+    setOverlay,
+    liveToolsRef: live.liveToolsRef,
+    setLiveTools: live.setLiveTools
+  });
+  const { startOpenRouterLogin, startDuddyLogin, openLoginPicker } =
+    useLoginFlows({ session, setOverlay, addNote });
+
+  const turn = useAgentTurn({
+    ...live,
+    session,
+    toolCtxRef,
+    setTranscript,
+    addNote,
+    setDraft,
+    handleCommand: (text) => runCommand(text, {
+      session,
+      mode,
+      app,
+      setTranscript,
+      addNote,
+      setOverlay,
+      setStaticKey,
+      toolCtxRef,
+      startOpenRouterLogin,
+      startDuddyLogin,
+      openLoginPicker,
+      queueRef: turn.queueRef,
+      setQueued: turn.setQueued,
+      compactNow: turn.compactNow
+    })
   });
 
-  const {
-    startOpenRouterBrowserLogin,
-    openLoginPicker
-  } = useLoginFlows({ session, setOverlay, addNote });
+  const isWorking = turn.status === 'working';
 
-  // Фоновая загрузка метаданных при старте
-  useEffect(() => {
-    if (getProvider(session?.provider)?.local) {
-      warmupLocalModel(session, { mode });
-    }
-    if (!loadConfig().theme) {
-      openThemePicker(
-        { setOverlay, setStaticKey, addNote },
-        {
-          onDone: () => {
-            if (!session.apiKey && session.provider !== 'ollama') openLoginPicker();
-          }
-        }
-      );
-    } else if (!session.apiKey && session.provider !== 'ollama') {
-      openLoginPicker();
-    }
-    listModels(loadConfig()).catch(() => {});
-    getModelContextLength(session.model, session.provider, session.apiKey)
-      .then(len => {
-        session.contextLength = len;
-      })
-      .catch(() => {});
-
-    if (session.apiKey) {
-      fetchKeyInfo(session.apiKey, session.provider)
-        .then(info => {
-          if (info) session.keyInfo = info;
-        })
-        .catch(() => {});
-    }
-
-    checkForUpdate(session?.version)
-      .then(info => {
-        if (info) {
-          const m = updateMessage(info);
-          addNote(m.level, m.text);
-        }
-      })
-      .catch(() => {});
-  }, [session, openLoginPicker, addNote]);
-
+  useStartup({ session, mode, addNote, setOverlay, setStaticKey, openLoginPicker });
   useResizeRedraw(setStaticKey);
 
-  // Layout уже посчитан к моменту эффекта: если история с живым выводом не влезает
-  // над полем ввода, переносим её в Static и дальше экран прокручивается как обычно.
+  // Размеры уже посчитаны. Если история не помещается над полем ввода, отдаём её
+  // в Static, и дальше экран прокручивается как обычный вывод терминала
   useEffect(() => {
-    if (flushed || !contentRef.current || !contentInnerRef.current) return;
-    const available = measureElement(contentRef.current).height;
-    const needed = measureElement(contentInnerRef.current).height;
-    if (needed > available) {
+    if (flushed) return;
+    if (measureElement(contentRef.current).height > measureElement(viewportRef.current).height) {
       setFlushedKey(staticKey);
     }
   });
 
-  const {
-    status,
-    phase,
-    startedAt,
-    queued,
-    queueRef,
-    setQueued,
-    handleSend,
-    abort,
-    compactNow
-  } = useAgentTurn({
-    session,
-    toolCtxRef,
-    liveToolsRef,
-    setLiveTools,
-    commitLiveText,
-    queueLiveText,
-    liveTextBufferRef,
-    modelLabelRef,
-    setTranscript,
-    addNote,
-    setDraft,
-    handleCommand: (cmd) => handleCommandRef.current(cmd)
-  });
-
-  const { handleCommand } = useCommands({
-    session,
-    mode,
-    app,
-    setTranscript,
-    addNote,
-    setOverlay,
-    setStaticKey,
-    queueRef,
-    setQueued,
-    toolCtxRef,
-    startOpenRouterBrowserLogin,
-    openLoginPicker,
-    handleSend,
-    setDraft,
-    compactNow
-  });
-  handleCommandRef.current = handleCommand;
-
-  const cancelOverlay = useCallback(() => {
+  /** Закрывает окно. Каждое окно само знает, как называется его отмена */
+  const cancelOverlay = () => {
     if (!overlay) return false;
-    if (typeof overlay.cancel === 'function') overlay.cancel();
-    if (typeof overlay.onCancel === 'function') overlay.onCancel();
-    if (typeof overlay.onResolve === 'function') overlay.onResolve('no');
+    overlay.onCancel?.();
+    overlay.onResolve?.('no');
     setOverlay(null);
     return true;
-  }, [overlay]);
+  };
 
-  // Глобальный перехват клавиатуры (Ctrl+C, Esc, Shift+Tab)
+  /** Ctrl+C: прервать ответ, иначе закрыть окно, иначе выйти со второго нажатия */
+  const handleCtrlC = () => {
+    const overlayClosed = cancelOverlay();
+    if (isWorking) {
+      turn.abort();
+      return;
+    }
+    if (overlayClosed) return;
+
+    if (Date.now() - lastCtrlCRef.current < EXIT_CONFIRM_MS) {
+      app.exit();
+      return;
+    }
+    lastCtrlCRef.current = Date.now();
+    addNote('warn', 'Нажмите Ctrl+C ещё раз для выхода');
+  };
+
   useInput((input, key) => {
-    if (key.tab && key.shift && !overlay) {
-      setMode(nextMode(mode));
-      return;
-    }
-
-    if (key.ctrl && input === 'c') {
-      if (status === 'working') {
-        cancelOverlay();
-        abort();
-        return;
-      }
-      if (cancelOverlay()) {
-        return;
-      }
-      const now = Date.now();
-      if (now - lastSigintRef.current < 2500) {
-        app.exit();
-      } else {
-        lastSigintRef.current = now;
-        addNote('warn', 'Нажмите Ctrl+C ещё раз для выхода');
-      }
-      return;
-    }
-
-    if (key.escape && status === 'working') {
-      abort();
-    }
+    if (key.tab && key.shift && !overlay) setMode(nextMode(mode));
+    else if (key.ctrl && input === 'c') handleCtrlC();
+    else if (key.escape && isWorking) turn.abort();
   });
 
-  // До переноса в Static кадр занимает экран целиком (кроме строки под курсор Ink):
-  // история сверху, поле ввода и статус снизу. Обрезка лишнего держит кадр в пределах
-  // экрана в тот единственный кадр, пока эффект выше не перенесёт историю в Static.
+  // Пока история помещается, экран занят целиком: история сверху, ввод прижат к низу.
+  // Одна строка остаётся свободной, её занимает курсор Ink.
+  // Кадр выше экрана Ink стереть не может, и каждая перерисовка печатала бы его заново. Поэтому от длинного
+  // живого ответа виден только конец, целиком он попадёт в историю. Окна не режем: команду нужно видеть всю
+  const frameRows = Math.max(1, rows - 1);
+  const clipped = !flushed || !overlay;
   return h(
     Box,
-    { flexDirection: 'column', width: '100%', height: flushed ? undefined : Math.max(1, rows - 1) },
+    {
+      flexDirection: 'column',
+      width: '100%',
+      height: flushed ? undefined : frameRows,
+      maxHeight: clipped ? frameRows : undefined
+    },
     h(
       Box,
       {
-        ref: contentRef,
+        ref: viewportRef,
         flexDirection: 'column',
         flexGrow: flushed ? 0 : 1,
-        flexShrink: flushed ? 0 : 1,
-        overflow: flushed ? 'visible' : 'hidden'
+        flexShrink: clipped ? 1 : 0,
+        overflow: clipped ? 'hidden' : 'visible',
+        justifyContent: flushed ? 'flex-end' : 'flex-start'
       },
       h(
         Box,
-        { ref: contentInnerRef, flexDirection: 'column', flexShrink: 0 },
+        { ref: contentRef, flexDirection: 'column', flexShrink: 0 },
         h(Transcript, { items: transcript, session, staticKey, flushed }),
-        h(LiveOutput, { liveTools, liveText }),
+        h(LiveOutput, { liveTools: live.liveTools, liveText: live.liveText }),
         h(WorkingIndicator, {
-          status,
-          phase,
-          startedAt,
+          status: turn.status,
+          phase: turn.phase,
+          startedAt: turn.startedAt,
           waitingForUser: overlay?.kind === 'approval',
-          getPausedMs: () => toolCtxRef.current?.approvalWaitMs || 0
+          getPausedMs: () => toolCtxRef.current.approvalWaitMs || 0
         }),
         h(Overlay, { overlay })
       )
@@ -253,22 +174,16 @@ export function App({ session }) {
       Box,
       { flexDirection: 'column', flexShrink: 0 },
       h(InputBox, {
-        busy: status === 'working',
-        queued,
+        busy: isWorking,
+        queued: turn.queued,
         draft: draft.text,
         draftKey: draft.key,
         overlayOpen: Boolean(overlay),
         imagesSupported: findModel(session.model)?.vision !== false,
         commands: commandsFor(session),
-        onSend: handleSend
+        onSend: turn.handleSend
       }),
-      h(StatusBar, {
-        status,
-        session,
-        queuedCount: queued.length,
-        waitingForUser: overlay?.kind === 'approval',
-        mode
-      })
+      h(StatusBar, { status: turn.status, session, queuedCount: turn.queued.length, mode })
     )
   );
 }

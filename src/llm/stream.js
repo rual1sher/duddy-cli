@@ -1,111 +1,35 @@
-/**
- * @fileoverview Стриминг ответов модели с обработкой рассуждений.
- * Своих таймаутов нет — остановка только по внешнему AbortSignal (Esc).
- */
+/** @fileoverview Запрос к модели с потоковым ответом */
 
-import { createClient } from './client.js';
-import { createThinkFilter } from './thinkFilter.js';
-import { createToolCallState } from './toolCalls.js';
-import { parseRateHeaders } from '../models/limits.js';
 import { ensureLocalModelInfo } from '../models/catalog.js';
-import { getProvider } from './providers.js';
-import { buildRequestPayload, effortUnsupported } from './payload.js';
+import { parseRateHeaders } from '../models/limits.js';
+import { abortError, throwIfAborted } from './abort.js';
+import { createClient } from './client.js';
 import { createDeltaHandler } from './deltaHandler.js';
+import { buildRequestPayload, effortUnsupported } from './payload.js';
+import { getProvider } from './providers.js';
 
 /**
- * Открывает поток ответов модели с обработкой неподдерживаемых параметров
- *
- * @param {object} client - Клиент API
- * @param {object} payload - Полезная нагрузка запроса
- * @param {AbortSignal|null} signal - Внешний сигнал отмены
- * @param {string} reasoningEffort - Уровень рассуждений
- * @param {Function} [onWarning] - Колбэк для предупреждений
- * @param {string} [provider] - Идентификатор провайдера
- * @returns {Promise<{ stream: AsyncIterable<object>, rateLimits: object|null }>}
- */
-export async function openStream(client, payload, signal, reasoningEffort, onWarning, provider) {
-  while (true) {
-    try {
-      if (signal?.aborted) {
-        const abortErr = new Error('Request was aborted.');
-        abortErr.name = 'AbortError';
-        throw abortErr;
-      }
-      const { data, response } = await client.chat.completions
-        .create(payload, { signal })
-        .withResponse();
-      return {
-        stream: data,
-        rateLimits: parseRateHeaders(response?.headers)
-      };
-    } catch (err) {
-      if (err.name === 'AbortError' || signal?.aborted) {
-        const abortErr = new Error('Request was aborted.');
-        abortErr.name = 'AbortError';
-        throw abortErr;
-      }
-
-      const msg = (err.message || '').toLowerCase();
-      // Ollama: «"llama3.2:3b" does not support thinking»
-      const hasReasoning = msg.includes('thinking') || msg.includes('reasoning');
-      const hasEffortUnsupported =
-        (hasReasoning && msg.includes('not supported')) ||
-        ((err.status === 400 || err.statusCode === 400) && hasReasoning && msg.includes('support'));
-
-      if ((payload.reasoning_effort || payload.reasoning) && hasEffortUnsupported) {
-        const attemptedEffort = payload.reasoning_effort || payload.reasoning?.effort || reasoningEffort;
-        delete payload.reasoning_effort;
-        delete payload.reasoning;
-        effortUnsupported.add(`${provider}:${payload.model}`);
-        if (typeof onWarning === 'function') {
-          onWarning(`Модель не поддерживает уровень рассуждений «${attemptedEffort}» — запрос без него.`);
-        }
-        continue;
-      }
-
-      const hasToolOrFunc = msg.includes('tool') || msg.includes('function');
-      const hasToolSupport = msg.includes('support');
-
-      if (payload.tools && hasToolOrFunc && hasToolSupport) {
-        delete payload.tools;
-        if (typeof onWarning === 'function') {
-          onWarning('Модель не поддерживает инструменты — ответ без доступа к файлам.');
-        }
-        continue;
-      }
-
-      throw err;
-    }
-  }
-}
-
-/**
- * Стриминг ответа модели с фильтрацией рассуждений.
- * Своих таймаутов нет — остановка только по signal (Esc).
+ * Отправляет запрос и собирает ответ по частям. Своих таймаутов нет, остановка только через signal.
  *
  * @param {object} params
- * @param {string} [params.provider='openrouter']
- * @param {string} params.apiKey
- * @param {string} params.model
- * @param {string} [params.sessionId] - Идентификатор сессии для маршрутизации OpenRouter
- * @param {Array<object>} params.messages
- * @param {Array<object>} [params.tools]
- * @param {number} [params.maxTokens]
- * @param {number} [params.temperature=0.4]
- * @param {string} [params.reasoningEffort='auto']
- * @param {AbortSignal} [params.signal]
- * @param {(think: string) => void} [params.onReasoning]
- * @param {(text: string) => void} [params.onChunk]
- * @param {(warning: string) => void} [params.onWarning]
- * @param {(modelId: string) => void} [params.onModel]
- * @param {Function} [params.onRequest] - Колбэк перед каждым HTTP-запросом (для счётчика)
- * @returns {Promise<{
- *   content: string,
- *   toolCalls: Array<object>|null,
- *   usage: object|null,
- *   routedModel: string,
- *   rateLimits: object|null
- * }>}
+ * @param {string} [params.provider] - Провайдер
+ * @param {string} params.apiKey - Ключ API
+ * @param {string} params.model - Модель
+ * @param {string} [params.sessionId] - Id сессии для OpenRouter
+ * @param {Array<object>} params.messages - Сообщения
+ * @param {Array<object>} [params.tools] - Инструменты
+ * @param {number} [params.maxTokens] - Лимит длины ответа
+ * @param {number} [params.temperature] - Случайность ответа
+ * @param {string} [params.reasoningEffort] - Уровень рассуждений
+ * @param {AbortSignal} [params.signal] - Отмена
+ * @param {(think: string) => void} [params.onReasoning] - Пришли рассуждения
+ * @param {(text: string) => void} [params.onChunk] - Пришёл текст ответа
+ * @param {(text: string) => void} [params.onTextReset] - Прежний текст был рассуждениями, заменить его на этот
+ * @param {(warning: string) => void} [params.onWarning] - Предупреждение для пользователя
+ * @param {(modelId: string) => void} [params.onModel] - Стало известно, какая модель отвечает
+ * @param {Function} [params.onRequest] - Перед каждым HTTP-запросом
+ * @returns {Promise<{ content: string, toolCalls: Array<object>|null, usage: object|null,
+ *   routedModel: string, rateLimits: object|null }>}
  */
 export async function streamChatCompletion({
   provider = 'openrouter',
@@ -120,88 +44,72 @@ export async function streamChatCompletion({
   signal,
   onReasoning,
   onChunk,
+  onTextReset,
   onWarning,
   onModel,
   onRequest
 }) {
-  if (!apiKey) {
-    throw new Error('Ключ API не настроен — выполните /login');
-  }
+  if (!apiKey) throw new Error('Ключ API не настроен — выполните /login');
 
-  if (getProvider(provider)?.local) {
-    await ensureLocalModelInfo(model);
-  }
+  // Возможности локальной модели нужны, чтобы собрать запрос
+  if (getProvider(provider).local) await ensureLocalModelInfo(model);
 
   const client = createClient(apiKey, provider, { onRequest });
-  const requestPayload = buildRequestPayload({
-    model,
-    messages,
-    temperature,
-    maxTokens,
-    tools,
-    reasoningEffort,
-    provider,
-    sessionId
+  const payload = buildRequestPayload({
+    provider, model, messages, temperature, maxTokens, tools, reasoningEffort, sessionId
   });
+  const handler = createDeltaHandler({ onText: onChunk, onTextReset, onReasoning, onModel });
 
-  let fullResponse = '';
-  const state = createToolCallState();
-  const thinkFilter = createThinkFilter(
-    (text) => {
-      fullResponse += text;
-      if (typeof onChunk === 'function') {
-        onChunk(text);
-      }
-    },
-    (think) => {
-      if (typeof onReasoning === 'function') {
-        onReasoning(think);
-      }
-    }
-  );
-
-  const deltaHandler = createDeltaHandler({
-    state,
-    thinkFilter,
-    onModel,
-    onReasoning,
-    hasResponse: () => Boolean(fullResponse)
-  });
-
-  let streamResult = null;
   try {
-    streamResult = await openStream(client, requestPayload, signal, reasoningEffort, onWarning, provider);
-    const stream = streamResult.stream;
-
+    const { stream, rateLimits } = await openStream(client, payload, { provider, signal, onWarning });
     for await (const chunk of stream) {
-      deltaHandler.handleChunk(chunk);
+      handler.handleChunk(chunk);
     }
-
-    // OpenAI SDK тихо завершает поток при abort вместо выброса ошибки
-    if (signal?.aborted) {
-      const abortErr = new Error('Request was aborted.');
-      abortErr.name = 'AbortError';
-      throw abortErr;
-    }
+    // При отмене SDK завершает поток молча, как будто ответ закончился
+    throwIfAborted(signal);
+    return { ...handler.finish(), rateLimits };
   } catch (err) {
-    if (signal?.aborted || err.name === 'AbortError') {
-      const abortErr = new Error('Request was aborted.');
-      abortErr.name = 'AbortError';
-      throw abortErr;
+    throw signal?.aborted || err.name === 'AbortError' ? abortError() : err;
+  }
+}
+
+/** Открывает поток. Если модель не знает какой-то параметр, убирает его и пробует ещё раз */
+async function openStream(client, payload, { provider, signal, onWarning }) {
+  while (true) {
+    throwIfAborted(signal);
+    try {
+      const { data, response } = await client.chat.completions.create(payload, { signal }).withResponse();
+      return { stream: data, rateLimits: parseRateHeaders(response?.headers) };
+    } catch (err) {
+      const warning = !signal?.aborted && removeUnsupportedParam(payload, err, provider);
+      if (!warning) throw err;
+      onWarning?.(warning);
     }
-    throw err;
+  }
+}
+
+/**
+ * Убирает из запроса то, на что пожаловалась модель. Возвращает предупреждение или null, если дело в другом.
+ * Тексты у провайдеров разные, например у Ollama: «"llama3.2:3b" does not support thinking».
+ */
+function removeUnsupportedParam(payload, err, provider) {
+  const msg = (err.message || '').toLowerCase();
+  const status = err.status || err.statusCode;
+
+  const effort = payload.reasoning_effort || payload.reasoning?.effort;
+  const aboutReasoning = msg.includes('thinking') || msg.includes('reasoning');
+  const isRefused = msg.includes('not supported') || (status === 400 && msg.includes('support'));
+  if (effort && aboutReasoning && isRefused) {
+    delete payload.reasoning_effort;
+    delete payload.reasoning;
+    effortUnsupported.add(`${provider}:${payload.model}`);
+    return `Модель не поддерживает уровень рассуждений «${effort}» — запрос без него.`;
   }
 
-  deltaHandler.flushPendingThinking();
-  thinkFilter.end();
-
-  const toolCalls = state.calls;
-
-  return {
-    content: fullResponse,
-    toolCalls: toolCalls.length > 0 ? toolCalls : null,
-    usage: deltaHandler.usage,
-    routedModel: deltaHandler.routedModel,
-    rateLimits: streamResult?.rateLimits ?? null
-  };
+  const aboutTools = msg.includes('tool') || msg.includes('function');
+  if (payload.tools && aboutTools && msg.includes('support')) {
+    delete payload.tools;
+    return 'Модель не поддерживает инструменты — ответ без доступа к файлам.';
+  }
+  return null;
 }

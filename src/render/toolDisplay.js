@@ -3,6 +3,7 @@
  */
 
 import path from 'node:path';
+import { showHidden } from '../tools/preview.js';
 
 /**
  * Склонение существительных с числительными в русском языке
@@ -76,10 +77,16 @@ function toRelativePath(targetPath) {
  * @returns {string}
  */
 export function toolTarget(name, args) {
-  if (name === 'bash') return String(args?.command ?? '').split('\n')[0].slice(0, 100);
+  if (name === 'bash') return commandTarget(String(args?.command ?? '').trim());
   if (name === 'grep' || name === 'glob') return args?.pattern ?? '';
   if (name === 'list_dir') return toRelativePath(args?.path?.trim?.() || '.');
   return toRelativePath(args?.path ?? '');
+}
+
+/** Первая строка команды. Про остальные строки пишем, чтобы они не прошли незамеченными */
+function commandTarget(command) {
+  const [first, ...rest] = command.split('\n');
+  return showHidden(first) + (rest.length > 0 ? ` (+${plural(rest.length, 'строка', 'строки', 'строк')})` : '');
 }
 
 /**
